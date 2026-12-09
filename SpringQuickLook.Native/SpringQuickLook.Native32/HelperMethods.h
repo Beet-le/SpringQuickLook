@@ -19,8 +19,8 @@
 class HelperMethods
 {
 public:
-    static void GetSelectedInternal(CComPtr<IShellBrowser> psb, PWCHAR buffer);
-    static void ObtainFirstItem(CComPtr<IDataObject> dao, PWCHAR buffer);
+    static void GetSelectedInternal(ComPtr<IShellBrowser> psb, PWCHAR buffer);
+    static void ObtainFirstItem(ComPtr<IDataObject> dao, PWCHAR buffer);
     static bool IsCursorActivated(HWND hwndfg);
     static bool IsExplorerSearchBoxFocused();
     static bool HelperMethods::IsUWP();

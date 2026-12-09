@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -97,36 +98,81 @@ internal static class SpringQuickLook
         }
     }
 
+    private static readonly SelectionChannel _selectionChannel = new();
+
     internal static string GetCurrentSelection()
     {
-        StringBuilder sb = new(MaxPath);
-        // communicate with COM in a separate STA thread
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                if (App.IsArm64)
-                    GetCurrentSelectionNative_arm64(sb);
-                else if (App.Is64Bit)
-                    GetCurrentSelectionNative_64(sb);
-                else
-                    GetCurrentSelectionNative_32(sb);
-            }
-            catch (Exception e)
-            {
-                Debug.WriteLine(e);
-            }
-        });
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-        if (sb.Length > 2 && sb[0] == '"' && sb[sb.Length - 1] == '"')
+        var result = _selectionChannel.Invoke();
+
+        if (result.Length > 2 && result[0] == '"' && result[result.Length - 1] == '"')
         {
             // We got a quoted string which breaks ResolveShortcut
-            sb.Remove(sb.Length - 1, 1); // remove last "
-            sb.Remove(0, 1);             // remove first "
+            result = result.Substring(1, result.Length - 2);
         }
-        return ResolveShortcut(sb?.ToString() ?? string.Empty);
+        return ResolveShortcut(result);
+    }
+
+    /// <summary>
+    /// Runs COM selection queries on one dedicated STA thread with a reused
+    /// 64-KiB buffer, instead of creating a thread + buffer on every call
+    /// (FocusMonitor polls this every 500 ms while a preview is open).
+    /// </summary>
+    private sealed class SelectionChannel
+    {
+        private readonly Thread _thread;
+        private readonly BlockingCollection<Action> _queue = [];
+        private readonly StringBuilder _buffer = new(MaxPath);
+
+        public SelectionChannel()
+        {
+            _thread = new Thread(Loop)
+            {
+                IsBackground = true,
+                Name = "SpringQuickLook.Selection",
+            };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+        }
+
+        private void Loop()
+        {
+            // _buffer is only touched on this thread, so it can be reused safely.
+            foreach (var action in _queue.GetConsumingEnumerable())
+                action();
+        }
+
+        public string Invoke()
+        {
+            using var done = new ManualResetEventSlim();
+            string result = null;
+
+            _queue.Add(() =>
+            {
+                try
+                {
+                    _buffer.Clear();
+                    if (App.IsArm64)
+                        GetCurrentSelectionNative_arm64(_buffer);
+                    else if (App.Is64Bit)
+                        GetCurrentSelectionNative_64(_buffer);
+                    else
+                        GetCurrentSelectionNative_32(_buffer);
+                    result = _buffer.ToString();
+                }
+                catch (Exception e)
+                {
+                    Debug.WriteLine(e);
+                    result = string.Empty;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+
+            done.Wait();
+            return result ?? string.Empty;
+        }
     }
 
     private static string ResolveShortcut(string path)
@@ -136,11 +182,18 @@ internal static class SpringQuickLook
         if (Path.GetExtension(path).ToLower() != ".lnk") return path;
 
         var link = new ShellLink();
-        ((IPersistFile)link).Load(path, 0);
-        var sb = new StringBuilder(MaxPath);
-        ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
+        try
+        {
+            ((IPersistFile)link).Load(path, 0);
+            var sb = new StringBuilder(MaxPath);
+            ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
 
-        return sb.Length == 0 ? path : sb.ToString();
+            return sb.Length == 0 ? path : sb.ToString();
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(link);
+        }
     }
 
     internal enum FocusedWindowType

@@ -23,23 +23,29 @@ namespace SpringQuickLook.Plugin.PDFViewer;
 
 public class PdfDocumentWrapper : IDisposable
 {
+    private readonly string _password;
+
     public PdfDocumentWrapper(Stream stream, string password = null)
     {
-        PdfStream = new MemoryStream((int)stream.Length);
-        stream.CopyTo(PdfStream);
+        _password = password;
 
+        // The stream is owned by this wrapper: PdfiumViewer reads it lazily
+        // via seek callbacks and never closes it, so it stays open until Dispose.
+        // Holding the original stream directly avoids duplicating the whole
+        // file into a MemoryStream (which also leaked the FileStream handle).
+        PdfStream = stream;
         PdfDocument = PdfDocument.Load(PdfStream, password);
     }
 
     public PdfDocument PdfDocument { get; private set; }
 
-    public MemoryStream PdfStream { get; private set; }
+    public Stream PdfStream { get; private set; }
 
     public void Dispose()
     {
-        PdfDocument.Dispose();
+        PdfDocument?.Dispose();
         PdfDocument = null;
-        PdfStream.Dispose();
+        PdfStream?.Dispose();
         PdfStream = null;
     }
 
@@ -48,10 +54,8 @@ public class PdfDocumentWrapper : IDisposable
         var oldD = PdfDocument;
 
         PdfStream.Position = 0;
-        var newObj = new PdfDocumentWrapper(PdfStream);
-        PdfDocument = newObj.PdfDocument;
-        PdfStream = newObj.PdfStream;
+        PdfDocument = PdfDocument.Load(PdfStream, _password);
 
-        oldD.Dispose();
+        oldD?.Dispose();
     }
 }

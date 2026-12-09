@@ -112,6 +112,8 @@ internal static class WindowsThumbnailProvider
 
         if (isAlplaBitmap)
             return result;
+
+        result.Dispose(); // No alpha detected; avoid leaking the unused GDI+ surface
         return srcBitmap;
     }
 

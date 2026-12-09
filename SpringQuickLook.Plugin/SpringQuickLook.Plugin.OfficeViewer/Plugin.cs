@@ -15,6 +15,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using SpringQuickLook.Common.Plugin;
+using SpringQuickLook.Plugin.PDFViewer;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -25,6 +26,10 @@ public class Plugin : IViewer
 {
     private readonly string[] _formats =
         [".doc", ".docm", ".docx", ".rtf", ".xls", ".xlsx", ".xlsm", ".pptx", ".pptm", ".potx", ".potm"];
+
+    // Presentations are shown through a PdfViewerControl; keep a reference so
+    // Cleanup can release the PDFium document and the converted stream.
+    private PdfViewerControl _pdfViewer;
 
     public int Priority => 0;
 
@@ -45,15 +50,25 @@ public class Plugin : IViewer
 
     public void View(string path, ContextObject context)
     {
-        var viewer = SyncfusionControl.Open(path);
+        // PowerPoint decks are converted to PDF before they can be displayed.
+        // The conversion runs on a worker thread (see SyncfusionControl), so
+        // the window appears immediately with the busy overlay and becomes
+        // interactive once onDeferredContentReady fires.
+        var viewer = SyncfusionControl.Open(path, onDeferredContentReady: () => context.IsBusy = false);
+
+        _pdfViewer = viewer as PdfViewerControl;
 
         context.ViewerContent = viewer;
         context.Title = $"{Path.GetFileName(path)}";
 
-        context.IsBusy = false;
+        // Word and Excel viewers are usable as soon as they are returned.
+        if (_pdfViewer == null)
+            context.IsBusy = false;
     }
 
     public void Cleanup()
     {
+        _pdfViewer?.Dispose();
+        _pdfViewer = null;
     }
 }

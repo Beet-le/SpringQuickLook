@@ -312,7 +312,7 @@ void FilePilot::GetSelected(PWCHAR buffer)
         return;
 
     auto coInit = CoInitialize(nullptr);
-    CComPtr<IDataObject> clipboardBackup;
+    ComPtr<IDataObject> clipboardBackup;
 
     if (SUCCEEDED(coInit))
         OleGetClipboard(&clipboardBackup);
@@ -326,7 +326,7 @@ void FilePilot::GetSelected(PWCHAR buffer)
 
     if (clipboardCleared && clipboardBackup != nullptr)
     {
-        OleSetClipboard(clipboardBackup);
+        OleSetClipboard(clipboardBackup.Get());
         OleFlushClipboard();
     }
     else if (clipboardCleared)

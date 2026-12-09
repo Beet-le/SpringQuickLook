@@ -355,7 +355,10 @@ public partial class ViewerPanel : UserControl, IDisposable, INotifyPropertyChan
             if (!string.IsNullOrWhiteSpace(embeddedLyrics))
             {
                 var file = TagLib.File.Create(path);
-                embeddedLyrics = file.Tag.Lyrics;
+                using (file)
+                {
+                    embeddedLyrics = file.Tag.Lyrics;
+                }
 
                 // Check whether the tag of lyrics is present by TagLib#
                 if (!string.IsNullOrWhiteSpace(embeddedLyrics))

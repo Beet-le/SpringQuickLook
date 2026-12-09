@@ -1,4 +1,5 @@
-﻿using SpringQuickLook.Plugin.PDFViewer;
+﻿using SpringQuickLook.Common.Helpers;
+using SpringQuickLook.Plugin.PDFViewer;
 using Syncfusion;
 using Syncfusion.OfficeChartToImageConverter;
 using Syncfusion.Presentation;
@@ -10,6 +11,7 @@ using Syncfusion.UI.Xaml.SpreadsheetHelper;
 using Syncfusion.Windows.Controls.RichTextBoxAdv;
 using System;
 using System.IO;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,7 +22,12 @@ namespace SpringQuickLook.Plugin.OfficeViewer;
 
 internal static class SyncfusionControl
 {
-    public static Control Open(string path)
+    /// <param name="onDeferredContentReady">
+    /// Raised on the UI thread once deferred content (the converted slide deck)
+    /// has been attached, or when the conversion failed. Null for viewers that
+    /// are ready as soon as they are returned.
+    /// </param>
+    public static Control Open(string path, Action onDeferredContentReady = null)
     {
         // The Syncfusion method we are currently using does not support reading read-only file
         if ((File.GetAttributes(path) & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
@@ -64,7 +71,7 @@ internal static class SyncfusionControl
         {
             ".doc" or ".docx" or ".docm" or ".rtf" => OpenWord(path),
             ".xls" or ".xlsx" or ".xlsm" => OpenExcel(path),
-            ".pptx" or ".pptm" or ".potx" or ".potm" => OpenPowerpoint(path),
+            ".pptx" or ".pptm" or ".potx" or ".potm" => OpenPowerpoint(path, onDeferredContentReady),
             _ => new Label { Content = "File not supported." },
         };
     }
@@ -112,33 +119,105 @@ internal static class SyncfusionControl
         return sheet;
     }
 
-    private static Control OpenPowerpoint(string path)
+    private static Control OpenPowerpoint(string path, Action onReady)
     {
-        var ppt = Presentation.Open(path);
-        ppt.ChartToImageConverter = new ChartToImageConverter();
-
-        var settings = new PresentationToPdfConverterSettings
-        {
-            OptimizeIdenticalImages = true,
-            ShowHiddenSlides = true
-        };
-
-        var pdf = PresentationToPdfConverter.Convert(ppt, settings);
-
         var viewer = new PdfViewerControl();
 
-        var tempPdf = new MemoryStream();
-        pdf.Save(tempPdf);
-        pdf.Close(true);
-        pdf.Dispose();
-        ppt.Close();
-        ppt.Dispose();
-
-        viewer.Dispatcher.BeginInvoke(new Action(() =>
+        // Presentation-to-PDF conversion is CPU-heavy: large decks take tens of
+        // seconds and hundreds of MB of transient buffers. It used to run
+        // inline on the UI thread, freezing the whole window until the last
+        // slide was rendered. Run it on a dedicated below-normal STA worker
+        // instead: Syncfusion's chart-to-image rendering requires STA, and the
+        // window stays responsive (busy overlay) while the deck is prepared.
+        var thread = new Thread(() =>
         {
-            viewer.LoadPdf(tempPdf);
-            tempPdf.Dispose();
-        }), DispatcherPriority.Loaded);
+            MemoryStream tempPdf = null;
+
+            try
+            {
+                var ppt = Presentation.Open(path);
+                ppt.ChartToImageConverter = new ChartToImageConverter();
+
+                var settings = new PresentationToPdfConverterSettings
+                {
+                    OptimizeIdenticalImages = true,
+                    ShowHiddenSlides = true
+                };
+
+                var pdf = PresentationToPdfConverter.Convert(ppt, settings);
+
+                tempPdf = new MemoryStream();
+                pdf.Save(tempPdf);
+                pdf.Close(true);
+                pdf.Dispose();
+                ppt.Close();
+                ppt.Dispose();
+
+                if (viewer.IsDisposed)
+                {
+                    tempPdf.Dispose();
+                    return;
+                }
+
+                viewer.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        if (viewer.IsDisposed)
+                        {
+                            tempPdf.Dispose();
+                            return;
+                        }
+
+                        // PdfViewerControl takes ownership of the stream and disposes it
+                        viewer.LoadPdf(tempPdf);
+                    }
+                    finally
+                    {
+                        if (!viewer.IsDisposed)
+                            onReady?.Invoke();
+                    }
+                }), DispatcherPriority.Loaded);
+            }
+            catch (Exception e)
+            {
+                tempPdf?.Dispose();
+                ProcessHelper.WriteLog(e.ToString());
+
+                if (viewer.IsDisposed)
+                    return;
+
+                viewer.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        if (!viewer.IsDisposed)
+                        {
+                            viewer.Content = new TextBlock
+                            {
+                                Text = $"Failed to render the presentation: {e.Message}",
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                VerticalAlignment = VerticalAlignment.Center,
+                                TextWrapping = System.Windows.TextWrapping.Wrap,
+                                Margin = new Thickness(24),
+                            };
+                        }
+                    }
+                    finally
+                    {
+                        if (!viewer.IsDisposed)
+                            onReady?.Invoke();
+                    }
+                }), DispatcherPriority.Loaded);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "PresentationToPdfConversion",
+            Priority = ThreadPriority.BelowNormal,
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
 
         return viewer;
     }

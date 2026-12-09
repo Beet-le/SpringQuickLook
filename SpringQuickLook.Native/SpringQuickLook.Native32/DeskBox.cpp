@@ -35,12 +35,12 @@ namespace
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
             return false;
 
-        CComPtr<IShellLinkW> shellLink;
-        if (FAILED(shellLink.CoCreateInstance(CLSID_ShellLink)))
+        ComPtr<IShellLinkW> shellLink;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&shellLink))))
             return false;
 
-        CComQIPtr<IPersistFile> persist(shellLink);
-        if (!persist)
+        ComPtr<IPersistFile> persist;
+        if (FAILED(shellLink.As(&persist)))
             return false;
 
         if (FAILED(persist->Load(shortcutPath, STGM_READ)))

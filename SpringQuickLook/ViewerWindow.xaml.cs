@@ -65,6 +65,11 @@ public partial class ViewerWindow : Window
 
         StateChanged += (_, _) => _ignoreNextWindowSizeChange = true;
 
+        // Let ProcessHelper know when a preview is on screen: while none is, it
+        // keeps trimming the idle working set (plugin tail work otherwise
+        // faults the pages back in long after the window has closed).
+        IsVisibleChanged += (_, _) => ProcessHelper.NotifyViewerVisibilityChanged(IsVisible);
+
         windowFrameContainer.PreviewMouseMove += ShowWindowCaptionContainer;
 
         Topmost = SettingHelper.Get("Topmost", false);

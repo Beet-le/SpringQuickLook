@@ -18,8 +18,10 @@
 using SpringQuickLook.Common.NativeMethods;
 using System;
 using System.Diagnostics;
+using System.Runtime;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 
@@ -29,10 +31,114 @@ public static class ProcessHelper
 {
     private const int ErrorInsufficientBuffer = 0x7A;
 
-    public static void PerformAggressiveGC()
+    private static long _lastAggressiveGcTicks;
+
+    // Number of visible preview windows. While it is zero, the idle watchdog
+    // below keeps the working set trimmed.
+    private static int _visibleViewerCount;
+
+    // Working-set trims do not pause the application, so a trailing series of
+    // them is cheap; some plugins (PDF rendering, office layout) keep touching
+    // memory for several seconds after their window closes, which would fault
+    // the pages right back in after a single early trim.
+    private static readonly int[] TrimScheduleMs = [3000, 7000, 11000, 15000, 19000, 23000, 27000];
+
+    // Some plugins keep working long after their window is gone (archive
+    // scanning, asynchronous previews), faulting pages back in even beyond the
+    // fixed schedule above. While no preview window is shown, trim again every
+    // few seconds so the idle footprint stays flat whichever format was shown.
+    private static readonly Timer IdleTrimTimer = new(IdleTrimTick, null, 5000, 5000);
+
+    public static void NotifyViewerVisibilityChanged(bool isVisible)
     {
-        // delay some time to make sure that all windows are closed
-        Task.Delay(2000).ContinueWith(t => GC.Collect(GC.MaxGeneration));
+        if (isVisible)
+        {
+            Interlocked.Increment(ref _visibleViewerCount);
+        }
+        else if (Interlocked.Decrement(ref _visibleViewerCount) < 0)
+        {
+            // Visibility events can arrive unbalanced during shutdown or when a
+            // window is replaced; clamp so the idle watchdog does not stay off.
+            Interlocked.Exchange(ref _visibleViewerCount, 0);
+        }
+    }
+
+    private static void IdleTrimTick(object state)
+    {
+        if (Volatile.Read(ref _visibleViewerCount) <= 0)
+            TrimWorkingSet();
+    }
+
+    public static void PerformAggressiveGC(bool includeLatePass = false)
+    {
+        // Trim repeatedly over the post-close window so every plugin's teardown
+        // work (whatever format was previewed) ends with its pages evicted.
+        foreach (var delayMs in TrimScheduleMs)
+            Task.Delay(delayMs).ContinueWith(_ => TrimWorkingSet());
+
+        // The compacting collection is expensive; keep it throttled so rapid
+        // preview toggling cannot schedule a blocking GC mid-render.
+        var now = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastAggressiveGcTicks);
+        if (now - last < TimeSpan.FromSeconds(30).Ticks)
+            return;
+        if (Interlocked.CompareExchange(ref _lastAggressiveGcTicks, now, last) != last)
+            return;
+
+        // Delay some time to make sure that all windows are closed and no
+        // preview is being rendered, then compact the LOH as well: startup
+        // transient buffers (embedded-assembly extraction, first-window
+        // initialization) leave large dead byte[] behind. A plain Gen2 collect
+        // frees the objects but keeps the LOH segment; CompactOnce returns it.
+        Task.Delay(2000).ContinueWith(_ => CompactAndTrim());
+
+        // Late startup allocations (toasts, first render caches) only settle
+        // after the first pass; give them one more pass so the idle footprint
+        // starts low instead of waiting for the first window close.
+        if (includeLatePass)
+            Task.Delay(12000).ContinueWith(_ => CompactAndTrim());
+    }
+
+    private static void CompactAndTrim()
+    {
+        try
+        {
+            var before = GC.GetTotalMemory(false);
+
+            // Finalizers (file handles, GDI+ objects) can keep buffers reachable
+            // until they run; drain them before the compaction pass.
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+
+            // Forced matters: Optimized lets the GC skip the collection entirely,
+            // which would also swallow the pending CompactOnce request.
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+
+            var after = GC.GetTotalMemory(false);
+            if (before - after > 1024 * 1024)
+                WriteLog($"Aggressive GC reclaimed {(before - after) / (1024 * 1024)} MB of managed memory.");
+        }
+        catch (Exception)
+        {
+            // GC passes are best effort.
+        }
+
+        // Hand the compacted heap back to the OS instead of waiting for paging
+        // pressure; the next preview will fault the pages back in on demand.
+        TrimWorkingSet();
+    }
+
+    private static void TrimWorkingSet()
+    {
+        try
+        {
+            _ = Kernel32.SetProcessWorkingSetSize(Kernel32.GetCurrentProcess(), -1, -1);
+        }
+        catch (Exception)
+        {
+            // Best effort only.
+        }
     }
 
     public static bool IsRunningAsUWP()

@@ -257,6 +257,12 @@ public partial class App : Application
         CheckUpdate();
 
         CheckAndRegisterPluginIcon();
+
+        // Startup allocates transient multi-MB buffers (embedded assembly
+        // extraction, first-window initialization) that end up as dead objects
+        // on the LOH. Reclaim them once the startup burst has settled so the
+        // idle footprint stays low instead of waiting for the first close.
+        ProcessHelper.PerformAggressiveGC(includeLatePass: true);
     }
 
     protected override void OnExit(ExitEventArgs e)

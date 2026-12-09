@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+
+    <!-- Headless Office -> PDF converter used by the Qt edition.
+         Reuses the same Syncfusion pipeline/license as the C# OfficeViewer plugin. -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net462</TargetFramework>
+        <UseWPF>true</UseWPF>
+        <RootNamespace>SpringQuickLook.OfficeBridge</RootNamespace>
+        <AssemblyName>SpringQuickLook.OfficeBridge</AssemblyName>
+        <LangVersion>latest</LangVersion>
+        <PlatformTarget>x64</PlatformTarget>
+        <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+        <OutputPath>bin\</OutputPath>
+        <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+        <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Syncfusion.DocToPDFConverter.Wpf" Version="32.1.19" />
+        <PackageReference Include="Syncfusion.ExcelToPDFConverter.Wpf" Version="32.1.19" />
+        <PackageReference Include="Syncfusion.PresentationToPdfConverter.Wpf" Version="32.1.19" />
+        <PackageReference Include="Syncfusion.OfficeChartToImageConverter.Wpf" Version="32.1.19" />
+    </ItemGroup>
+
+</Project>

@@ -187,10 +187,9 @@ public class ViewWindowManager : IDisposable
 
         RunFocusMonitor();
 
-        var matchedPlugin = PluginManager.GetInstance().LoadedPlugins.Find(p =>
-        {
-            return p.GetType().Assembly.GetName().Name == plugin;
-        });
+        // The target plugin may not be loaded yet (lazy loading); find by name
+        // loads its assembly on demand so cross-plugin menu links keep working.
+        var matchedPlugin = PluginManager.GetInstance().FindLoadedPluginByName(plugin);
 
         if (matchedPlugin != null)
         {

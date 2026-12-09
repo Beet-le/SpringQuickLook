@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/">
+        <file>app.ico</file>
+        <file>app_black.ico</file>
+        <file>app_white.ico</file>
+        <file>app_black_16.ico</file>
+        <file>app_white_16.ico</file>
+        <file>segfluent.ttf</file>
+        <file>segmdl2.ttf</file>
+        <file>Translations.config</file>
+    </qresource>
+</RCC>

@@ -46,7 +46,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     }
 
     pDll = LoadLibrary(L"SpringQuickLook.Native32.dll");
+    if (pDll == nullptr)
+        return 0;
+
     pGCS = reinterpret_cast<PGCS>(GetProcAddress(pDll, "GetCurrentSelection"));
+    if (pGCS == nullptr)
+        return 0;
 
     WM_HOOK_NOTIFY = RegisterWindowMessage(L"WM_QUICKLOOK_HOOK_NOTIFY_MSG");
 
@@ -81,6 +86,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 void GetCurrentSelection()
 {
+    if (pGCS == nullptr)
+        return;
+
     // This function runs inside the target process. Some of them may already support Long Path.
     // Therefore, we must assume all of them support Long Path to avoid buffer overflow.
     WCHAR dllBuffer[MAX_PATH_EX] = {'\0'};
@@ -97,7 +105,7 @@ void GetCurrentSelection()
         return;
     }
 
-    wcscpy_s(buffer, wcslen(dllBuffer) + 1, dllBuffer);
+    wcscpy_s(buffer, MAX_PATH_EX, dllBuffer);
 
     UnmapViewOfFile(buffer);
     CloseHandle(hMapFile);

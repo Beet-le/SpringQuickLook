@@ -25,7 +25,9 @@
 
 
 // TODO: reference additional headers your program requires here
-#include<atlcomcli.h>
+// WRL ComPtr replaces ATL CComPtr so the build does not require the ATL component
+#include<wrl/client.h>
+using Microsoft::WRL::ComPtr;
 #include<Exdisp.h>
 #include<Shobjidl.h>
 #include<shlguid.h>

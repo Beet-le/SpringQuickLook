@@ -71,9 +71,18 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
 
     public PdfDocumentWrapper PdfDocumentWrapper { get; private set; }
 
+    /// <summary>
+    /// Set once the host window has disposed the control. Background work that
+    /// finishes later (e.g. a presentation-to-PDF conversion) must check this
+    /// before touching the control or its document wrapper.
+    /// </summary>
+    public bool IsDisposed { get; private set; }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
+
+        IsDisposed = true;
 
         if (pagePanel != null)
         {
@@ -187,8 +196,6 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _viewRenderFactor = factor;
 
         pagePanel.SetScrollPosition(pos);
-
-        Dispatcher.Delay(500, t => GC.Collect());
     }
 
     private void UpdatePageViewWhenSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -236,7 +243,15 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     public void LoadPdf(string path, string password = null)
     {
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        PdfDocumentWrapper = new PdfDocumentWrapper(stream, password);
+        try
+        {
+            PdfDocumentWrapper = new PdfDocumentWrapper(stream, password);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
         _pdfLoaded = true;
 
         if (PdfDocumentWrapper.PdfDocument.PageCount < 2)

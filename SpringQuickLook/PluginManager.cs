@@ -1,4 +1,3 @@
-// Copyright © 2017-2026 QL-Win Contributors
 //
 // This file is part of SpringQuickLook program.
 //
@@ -32,12 +31,30 @@ namespace SpringQuickLook;
 public sealed class PluginManager
 {
     private static PluginManager _instance;
+    private static readonly object InstanceLock = new();
+
+    private readonly object _syncRoot = new();
+
+    // Every plugin assembly found on disk. Assemblies are only loaded when a
+    // preview resolves to them: on .NET Framework a loaded assembly can never
+    // be unloaded, so eagerly loading all of them is a permanent memory cost.
+    private readonly List<PluginDescriptor> _descriptors = [];
+
+    // Third-party plugins (not listed in PluginLazyLoadMap): their matching
+    // rules are unknown, so they keep the old behaviour of loading before the
+    // first preview instead of waiting for a mapped path.
+    private readonly HashSet<string> _unmappedPluginNames = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool _failedPluginsNotified;
 
     private PluginManager()
     {
-        LoadPlugins(App.UserPluginPath);
-        LoadPlugins(Path.Combine(App.AppPath, @"SpringQuickLook.Plugin\"));
-        InitLoadedPlugins();
+        DiscoverPlugins(App.UserPluginPath);
+        DiscoverPlugins(Path.Combine(App.AppPath, @"SpringQuickLook.Plugin\"));
+
+        // Plugins with startup side effects (PluginInstaller clears leftovers
+        // of a previous update). Everything else stays on disk.
+        EnsurePluginsLoaded(PluginLazyLoadMap.StartupPluginNames);
     }
 
     internal IViewer DefaultPlugin { get; } = new Plugin.InfoPanel.Plugin();
@@ -46,7 +63,13 @@ public sealed class PluginManager
 
     internal static PluginManager GetInstance()
     {
-        return _instance ??= new PluginManager();
+        if (_instance != null)
+            return _instance;
+
+        lock (InstanceLock)
+        {
+            return _instance ??= new PluginManager();
+        }
     }
 
     internal IViewer FindMatch(string path)
@@ -54,93 +77,217 @@ public sealed class PluginManager
         if (string.IsNullOrEmpty(path))
             return null;
 
-        var matched = GetInstance()
-            .LoadedPlugins.FirstOrDefault(plugin =>
-            {
-                var can = false;
-                try
-                {
-                    var timer = new Stopwatch();
-                    timer.Start();
+        // Unknown (third-party) plugins always participate, as before.
+        EnsurePluginsLoaded(_unmappedPluginNames);
 
-                    can = plugin.CanHandle(path);
+        var candidates = PluginLazyLoadMap.Resolve(path);
+        EnsurePluginsLoaded(candidates);
 
-                    timer.Stop();
-                    Debug.WriteLine($"{plugin.GetType()}: {can}, {timer.ElapsedMilliseconds}ms");
-                }
-                catch (Exception)
-                {
-                    // ignored
-                }
+        var matched = MatchLoaded(path);
 
-                return can;
-            });
+        if (matched == null && candidates == null)
+        {
+            // Path not covered by the map: content-probing plugins handle most
+            // of these (text, media, PDF, extension-less images) without
+            // pulling in the whole plugin set.
+            EnsurePluginsLoaded(PluginLazyLoadMap.ProbePluginNames);
+            matched = MatchLoaded(path);
+        }
+
+        if (matched == null)
+        {
+            // Last resort for exotic paths: load everything, which reproduces
+            // the precedence of the previous always-load-all design.
+            EnsurePluginsLoaded(AllPluginNames());
+            matched = MatchLoaded(path);
+        }
 
         return (matched ?? DefaultPlugin).GetType().CreateInstance<IViewer>();
     }
 
-    private void LoadPlugins(string folder)
+    /// <summary>
+    /// Finds an already loaded plugin instance by assembly name, loading its
+    /// assembly first when needed (used by the more-menu cross-plugin links).
+    /// </summary>
+    internal IViewer FindLoadedPluginByName(string pluginName)
+    {
+        if (string.IsNullOrEmpty(pluginName))
+            return null;
+
+        EnsurePluginsLoaded([pluginName]);
+
+        return LoadedPlugins.FirstOrDefault(plugin =>
+            string.Equals(plugin.GetType().Assembly.GetName().Name, pluginName,
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    private IEnumerable<string> AllPluginNames()
+    {
+        lock (_syncRoot)
+        {
+            return _descriptors.Select(descriptor => descriptor.Name).ToArray();
+        }
+    }
+
+    private void DiscoverPlugins(string folder)
     {
         if (!Directory.Exists(folder))
             return;
 
-        var failedPlugins = new List<(string Plugin, Exception Error)>();
-
-        Directory.GetFiles(folder, "SpringQuickLook.Plugin.*.dll", SearchOption.AllDirectories)
-            .ToList()
-            .ForEach(lib =>
-            {
-                try
-                {
-                    Assembly.LoadFrom(lib)
-                        .GetExportedTypes()
-                        .Where(t => !t.IsInterface && !t.IsAbstract
-                            && typeof(IViewer).IsAssignableFrom(t))
-                        .ToArray()
-                        .ForEach(t => LoadedPlugins.Add(t.CreateInstance<IViewer>()));
-                }
-                // 0x80131515: ERROR_ASSEMBLY_FILE_BLOCKED - Windows blocked the assembly due to security policy
-                catch (FileLoadException ex) when (ex.HResult == unchecked((int)0x80131515) && SettingHelper.IsPortableVersion())
-                {
-                    if (!HandleSecurityBlockedException()) throw;
-                }
-                catch (Exception ex)
-                {
-                    // Log the error
-                    ProcessHelper.WriteLog($"Failed to load plugin {Path.GetFileName(lib)}: {ex}");
-                    failedPlugins.Add((Path.GetFileName(lib), ex));
-                }
-            });
-
-        LoadedPlugins = [.. LoadedPlugins.OrderByDescending(i => i.Priority)];
-
-        // If any plugins failed to load, show a message box with the details
-        if (failedPlugins.Any())
+        foreach (var lib in Directory.GetFiles(folder, "SpringQuickLook.Plugin.*.dll", SearchOption.AllDirectories))
         {
-            var message = "The following plugins failed to load:\n\n" +
-                string.Join("\n", failedPlugins.Select(f => $"• {f.Plugin}"));
+            var name = Path.GetFileNameWithoutExtension(lib);
 
-            MessageBox.Show(
-                message,
-                "Some Plugins Failed to Load",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
+            // First folder wins when the same assembly exists twice (user
+            // plugins are discovered before the bundled ones).
+            if (_descriptors.Any(d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            _descriptors.Add(new PluginDescriptor { Name = name, DllPath = lib });
+
+            if (!PluginLazyLoadMap.KnownPluginNames.Contains(name))
+                _unmappedPluginNames.Add(name);
         }
     }
 
-    private void InitLoadedPlugins()
+    private void EnsurePluginsLoaded(IEnumerable<string> pluginNames)
     {
-        LoadedPlugins.ForEach(i =>
+        if (pluginNames == null)
+            return;
+
+        var pending = new List<PluginDescriptor>();
+
+        lock (_syncRoot)
         {
+            foreach (var name in pluginNames)
+            {
+                if (string.IsNullOrEmpty(name))
+                    continue;
+
+                foreach (var descriptor in _descriptors)
+                {
+                    if (descriptor.IsLoaded ||
+                        !string.Equals(descriptor.Name, name, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    // Mark before loading so a broken plugin is not retried on
+                    // every preview (matches the old startup behaviour).
+                    descriptor.IsLoaded = true;
+                    pending.Add(descriptor);
+                    break;
+                }
+            }
+        }
+
+        if (pending.Count == 0)
+            return;
+
+        var loadedViewers = new List<IViewer>();
+        var failedPlugins = new List<(string Plugin, Exception Error)>();
+
+        foreach (var descriptor in pending)
+            LoadPluginAssembly(descriptor, loadedViewers, failedPlugins);
+
+        if (loadedViewers.Count > 0)
+        {
+            lock (_syncRoot)
+            {
+                // Same ordering as the old eager loader: priority descending,
+                // ties broken by assembly name (the previous file enumeration).
+                LoadedPlugins = [.. LoadedPlugins
+                    .Concat(loadedViewers)
+                    .OrderByDescending(plugin => plugin.Priority)
+                    .ThenBy(plugin => plugin.GetType().Assembly.GetName().Name,
+                        StringComparer.OrdinalIgnoreCase)];
+            }
+        }
+
+        if (failedPlugins.Count > 0)
+            ReportFailedPlugins(failedPlugins);
+    }
+
+    private static void LoadPluginAssembly(PluginDescriptor descriptor,
+        List<IViewer> sink, List<(string Plugin, Exception Error)> failedPlugins)
+    {
+        try
+        {
+            Assembly.LoadFrom(descriptor.DllPath)
+                .GetExportedTypes()
+                .Where(t => !t.IsInterface && !t.IsAbstract
+                    && typeof(IViewer).IsAssignableFrom(t))
+                .ToList()
+                .ForEach(t =>
+                {
+                    var viewer = t.CreateInstance<IViewer>();
+
+                    try
+                    {
+                        viewer.Init();
+                    }
+                    catch (Exception ex)
+                    {
+                        ProcessHelper.WriteLog($"Failed to initialize plugin {descriptor.Name}: {ex}");
+                    }
+
+                    sink.Add(viewer);
+                });
+        }
+        // 0x80131515: ERROR_ASSEMBLY_FILE_BLOCKED - Windows blocked the assembly due to security policy
+        catch (FileLoadException ex) when (ex.HResult == unchecked((int)0x80131515) && SettingHelper.IsPortableVersion())
+        {
+            if (!HandleSecurityBlockedException()) throw;
+        }
+        catch (Exception ex)
+        {
+            ProcessHelper.WriteLog($"Failed to load plugin {Path.GetFileName(descriptor.DllPath)}: {ex}");
+            failedPlugins.Add((Path.GetFileName(descriptor.DllPath), ex));
+        }
+    }
+
+    private IViewer MatchLoaded(string path)
+    {
+        var snapshot = LoadedPlugins;
+
+        return snapshot.FirstOrDefault(plugin =>
+        {
+            var can = false;
             try
             {
-                i.Init();
+                var timer = new Stopwatch();
+                timer.Start();
+
+                can = plugin.CanHandle(path);
+
+                timer.Stop();
+                Debug.WriteLine($"{plugin.GetType()}: {can}, {timer.ElapsedMilliseconds}ms");
             }
-            catch (Exception e)
+            catch (Exception)
             {
-                ProcessHelper.WriteLog(e.ToString());
+                // ignored
             }
+
+            return can;
         });
+    }
+
+    private void ReportFailedPlugins(List<(string Plugin, Exception Error)> failedPlugins)
+    {
+        lock (_syncRoot)
+        {
+            if (_failedPluginsNotified)
+                return;
+
+            _failedPluginsNotified = true;
+        }
+
+        var message = "The following plugins failed to load:\n\n" +
+            string.Join("\n", failedPlugins.Select(f => $"• {f.Plugin}"));
+
+        MessageBox.Show(
+            message,
+            "Some Plugins Failed to Load",
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
     }
 
     /// <summary>
@@ -223,5 +370,14 @@ public sealed class PluginManager
             ProcessHelper.WriteLog($"Failed to perform automatic unblock: {e}");
             return false;
         }
+    }
+
+    private sealed class PluginDescriptor
+    {
+        public string Name { get; set; }
+
+        public string DllPath { get; set; }
+
+        public bool IsLoaded { get; set; }
     }
 }

@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "stdafx.h"
+#include "strsafe.h"
 #include "DialogHook.h"
 #include "WoW64HookHelper.h"
 #include "HelperMethods.h"
@@ -26,7 +27,7 @@
 
 static HHOOK ghHook = nullptr; // Hook handle
 static UINT WM_HOOK_NOTIFY = 0;
-static WCHAR filePathBuffer[MAX_PATH] = {'\0'};
+static WCHAR filePathBuffer[MAX_PATH_EX] = {'\0'};
 
 #pragma data_seg()
 
@@ -34,8 +35,10 @@ static WCHAR filePathBuffer[MAX_PATH] = {'\0'};
 
 void DialogHook::GetSelected(PWCHAR buffer)
 {
-    if (HelperMethods::IsUWP())
+    if (buffer == nullptr || HelperMethods::IsUWP())
         return;
+
+    buffer[0] = L'\0';
 
     auto hwndfg = GetForegroundWindow();
     DWORD pid = 0;
@@ -50,13 +53,18 @@ void DialogHook::GetSelected(PWCHAR buffer)
 
     BOOL isTargetWoW64 = false;
     if (!IsWow64Process(hProc, &isTargetWoW64))
+    {
+        CloseHandle(hProc);
         return;
+    }
 
     CloseHandle(hProc);
 
     BOOL isSelfWoW64 = false;
     if (!IsWow64Process(GetCurrentProcess(), &isSelfWoW64))
         return;
+
+    filePathBuffer[0] = L'\0';
 
     // if SpringQuickLook is 64bit and target is 32bit, obtain result from the helper
     if (isTargetWoW64 && !isSelfWoW64)
@@ -72,19 +80,24 @@ void DialogHook::GetSelected(PWCHAR buffer)
             return;
 
         SendMessage(hwndfg, WM_HOOK_NOTIFY, 0, 0);
-        
-        GetLongPathName(filePathBuffer, buffer, MAX_PATH_EX);
+
+        if (filePathBuffer[0] == L'\0')
+            return;
+
+        const DWORD longPathLength = GetLongPathNameW(filePathBuffer, buffer, MAX_PATH_EX);
+        if (longPathLength == 0 || longPathLength >= MAX_PATH_EX)
+            StringCchCopyW(buffer, MAX_PATH_EX, filePathBuffer);
     }
 }
 
-void DialogHook::getSelectedInternal(CComPtr<IShellBrowser> psb, PWCHAR buffer)
+void DialogHook::getSelectedInternal(ComPtr<IShellBrowser> psb, PWCHAR buffer)
 {
-    CComPtr<IShellView> psv;
+    ComPtr<IShellView> psv;
     if (FAILED(psb->QueryActiveShellView(&psv)))
         return;
 
-    CComPtr<IDataObject> dao;
-    if (FAILED(psv->GetItemObject(SVGIO_SELECTION, IID_IDataObject, reinterpret_cast<void**>(&dao))))
+    ComPtr<IDataObject> dao;
+    if (FAILED(psv->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&dao))))
         return;
 
     return HelperMethods::ObtainFirstItem(dao, buffer);
@@ -100,22 +113,28 @@ void DialogHook::GetSelectedFromWoW64HookHelper(PWCHAR buffer)
     if (hHelperWnd == nullptr)
         return;
 
-    auto hMapFile = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, MAX_PATH * sizeof WCHAR,
+    auto hMapFile = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, MAX_PATH_EX * sizeof WCHAR,
                                       SHARED_MEM_NAME);
     if (hMapFile == nullptr)
         return;
 
-    auto sharedBuffer = static_cast<PWCHAR>(MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH * sizeof WCHAR));
+    auto sharedBuffer = static_cast<PWCHAR>(MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH_EX * sizeof WCHAR));
     if (sharedBuffer == nullptr)
     {
         CloseHandle(hMapFile);
         return;
     }
 
+    sharedBuffer[0] = L'\0';
     SendMessage(hHelperWnd, WM_HOOK_NOTIFY, 0, 0);
 
     // the sharedBuffer should now ready
-    GetLongPathName(sharedBuffer, buffer, MAX_PATH_EX);
+    if (sharedBuffer[0] != L'\0')
+    {
+        const DWORD longPathLength = GetLongPathNameW(sharedBuffer, buffer, MAX_PATH_EX);
+        if (longPathLength == 0 || longPathLength >= MAX_PATH_EX)
+            StringCchCopyW(buffer, MAX_PATH_EX, sharedBuffer);
+    }
 
     UnmapViewOfFile(sharedBuffer);
     CloseHandle(hMapFile);

@@ -37,10 +37,28 @@ EXPORT void Init()
 
 EXPORT Shell32::FocusedWindowType GetFocusedWindowType()
 {
-    return Shell32::GetFocusedWindowType();
+    try
+    {
+        return Shell32::GetFocusedWindowType();
+    }
+    catch (...)
+    {
+        return Shell32::INVALID;
+    }
 }
 
 EXPORT void GetCurrentSelection(PWCHAR buffer)
 {
-    Shell32::GetCurrentSelection(buffer);
+    if (buffer == nullptr)
+        return;
+
+    buffer[0] = L'\0';
+    try
+    {
+        Shell32::GetCurrentSelection(buffer);
+    }
+    catch (...)
+    {
+        buffer[0] = L'\0';
+    }
 }

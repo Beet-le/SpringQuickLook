@@ -27,12 +27,23 @@ public static class Kernel32
     [DllImport("kernel32.dll")]
     public static extern nint LoadLibrary(string lpFileName);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern nint LoadLibraryEx(string lpFileName, nint file, uint flags);
+
     [DllImport("kernel32.dll")]
     public static extern int GetCurrentPackageFullName(ref uint packageFullNameLength,
         [MarshalAs(UnmanagedType.LPWStr)] StringBuilder packageFullName);
 
     [DllImport("kernel32.dll")]
     public static extern nint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll")]
+    public static extern nint GetCurrentProcess();
+
+    // Passing (-1, -1) tells the OS to trim the working set of the process.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetProcessWorkingSetSize(nint process, nint minimumWorkingSetSize,
+        nint maximumWorkingSetSize);
 
     [DllImport("kernel32.dll")]
     public static extern bool GetProductInfo(int dwOSMajorVersion, int dwOSMinorVersion, int dwSpMajorVersion,

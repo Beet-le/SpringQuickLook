@@ -20,20 +20,20 @@
 
 #include "HelperMethods.h"
 
-void HelperMethods::GetSelectedInternal(CComPtr<IShellBrowser> psb, PWCHAR buffer)
+void HelperMethods::GetSelectedInternal(ComPtr<IShellBrowser> psb, PWCHAR buffer)
 {
-    CComPtr<IShellView> psv;
+    ComPtr<IShellView> psv;
     if (FAILED(psb->QueryActiveShellView(&psv)))
         return;
 
-    CComPtr<IDataObject> dao;
-    if (FAILED(psv->GetItemObject(SVGIO_SELECTION, IID_IDataObject, reinterpret_cast<void**>(&dao))))
+    ComPtr<IDataObject> dao;
+    if (FAILED(psv->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&dao))))
         return;
 
     return ObtainFirstItem(dao, buffer);
 }
 
-void HelperMethods::ObtainFirstItem(CComPtr<IDataObject> dao, PWCHAR buffer)
+void HelperMethods::ObtainFirstItem(ComPtr<IDataObject> dao, PWCHAR buffer)
 {
     if (!dao || !buffer)
         return;
@@ -55,18 +55,33 @@ void HelperMethods::ObtainFirstItem(CComPtr<IDataObject> dao, PWCHAR buffer)
     if (SUCCEEDED(dao->GetData(&formatetc, &medium)))
     {
         HDROP hDrop = HDROP(medium.hGlobal);
-        int count = DragQueryFile(hDrop, 0xFFFFFFFF, nullptr, 0);
-        if (count >= 1)
+        if (hDrop != nullptr)
         {
-            WCHAR localBuffer[MAX_PATH] = { '\0' };
-            if (DragQueryFileW(hDrop, 0, localBuffer, MAX_PATH) > 0)
+            const int count = DragQueryFile(hDrop, 0xFFFFFFFF, nullptr, 0);
+            if (count >= 1)
             {
-                GetLongPathName(localBuffer, buffer, MAX_PATH_EX);
-                ReleaseStgMedium(&medium);
-                return;
+                WCHAR localBuffer[MAX_PATH_EX] = { '\0' };
+                const int length = DragQueryFileW(hDrop, 0, localBuffer, MAX_PATH_EX);
+                if (length > 0 && length < MAX_PATH_EX)
+                {
+                    const DWORD longPathLength = GetLongPathNameW(localBuffer, buffer, MAX_PATH_EX);
+                    if (longPathLength > 0 && longPathLength < MAX_PATH_EX)
+                    {
+                        ReleaseStgMedium(&medium);
+                        return;
+                    }
+
+                    if (StringCchCopyW(buffer, MAX_PATH_EX, localBuffer) == S_OK)
+                    {
+                        ReleaseStgMedium(&medium);
+                        return;
+                    }
+                }
             }
-            ReleaseStgMedium(&medium);
         }
+
+        ReleaseStgMedium(&medium);
+        medium = {};
     }
 
     // If CF_HDROP fails, try CFSTR_SHELLIDLIST
@@ -84,6 +99,14 @@ void HelperMethods::ObtainFirstItem(CComPtr<IDataObject> dao, PWCHAR buffer)
             return;
         }
 
+        const SIZE_T mediumSize = GlobalSize(medium.hGlobal);
+        if (pida->cidl < 1 || pida->aoffset[0] >= mediumSize || pida->aoffset[1] >= mediumSize)
+        {
+            GlobalUnlock(medium.hGlobal);
+            ReleaseStgMedium(&medium);
+            return;
+        }
+
         ITEMIDLIST* pidlFolder = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[0]);
         ITEMIDLIST* pidlItem = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[1]);
         PIDLIST_ABSOLUTE pidlFull = ILCombine(pidlFolder, pidlItem);
@@ -94,7 +117,7 @@ void HelperMethods::ObtainFirstItem(CComPtr<IDataObject> dao, PWCHAR buffer)
             return;
 
         // Convert to IShellItem to get canonical parsing path
-        CComPtr<IShellItem> shellItem;
+        ComPtr<IShellItem> shellItem;
         if (SUCCEEDED(SHCreateItemFromIDList(pidlFull, IID_PPV_ARGS(&shellItem))))
         {
             PWSTR pszPath = nullptr;
@@ -114,7 +137,7 @@ bool HelperMethods::IsListaryToolbarVisible()
     auto CALLBACK findListaryWindowProc = [](__in HWND hwnd, __in LPARAM lParam)-> BOOL
     {
         WCHAR classBuffer[MAX_PATH] = {'\0'};
-        if (FAILED(GetClassName(hwnd, classBuffer, MAX_PATH)))
+        if (GetClassName(hwnd, classBuffer, MAX_PATH) == 0)
             return TRUE;
 
         if (wcsncmp(classBuffer, L"Listary_WidgetWin_", 18) == 0)
@@ -139,9 +162,11 @@ bool HelperMethods::IsListaryToolbarVisible()
 bool HelperMethods::IsExplorerSearchBoxFocused()
 {
     auto* hwnd = GetFocusedControl();
+    if (hwnd == nullptr)
+        return false;
 
     WCHAR classBuffer[MAX_PATH] = { '\0' };
-    if (FAILED(GetClassName(hwnd, classBuffer, MAX_PATH)))
+    if (GetClassName(hwnd, classBuffer, MAX_PATH) == 0)
         return false;
 
     return wcscmp(classBuffer, L"Windows.UI.Core.CoreWindow") == 0;
