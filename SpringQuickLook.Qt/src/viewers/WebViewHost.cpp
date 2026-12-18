@@ -7,6 +7,7 @@
 #include <QTextBrowser>
 #include <QVBoxLayout>
 
+#ifdef Q_OS_WIN
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -16,6 +17,14 @@
 #include <string>
 
 using Microsoft::WRL::ComPtr;
+#else
+#ifdef SQR_HAS_WEBENGINE
+#include <QWebEngineSettings>
+#include <QWebEngineView>
+#endif
+#endif
+
+#ifdef Q_OS_WIN
 
 struct WvState {
     bool alive = true;
@@ -137,12 +146,19 @@ QString userDataFolder()
 }
 
 } // namespace
+#else
+// Other platforms embed Qt WebEngine when the build provides it; the
+// QTextBrowser fallback stays behind it and is hidden once loading succeeds.
+struct WvState {};
+#endif
 
 WebViewHost::WebViewHost(const QString& fallbackHtml, const QUrl& navigateUrl, QWidget* parent)
     : QWidget(parent), m_fallbackHtml(fallbackHtml), m_navigateUrl(navigateUrl)
 {
+#ifdef Q_OS_WIN
     setAttribute(Qt::WA_NativeWindow);
     setAttribute(Qt::WA_DontCreateNativeAncestors);
+#endif
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -163,6 +179,7 @@ WebViewHost::WebViewHost(const QString& fallbackHtml, const QUrl& navigateUrl, Q
 
 WebViewHost::~WebViewHost()
 {
+#ifdef Q_OS_WIN
     if (m_state) {
         m_state->alive = false;
         if (m_state->controller)
@@ -177,6 +194,7 @@ WebViewHost::~WebViewHost()
         DestroyWindow(reinterpret_cast<HWND>(m_hostHwnd));
         m_hostHwnd = nullptr;
     }
+#endif
 }
 
 void WebViewHost::resizeEvent(QResizeEvent* e)
@@ -187,6 +205,7 @@ void WebViewHost::resizeEvent(QResizeEvent* e)
 
 void WebViewHost::startInit()
 {
+#ifdef Q_OS_WIN
     if (m_initStarted)
         return;
     m_initStarted = true;
@@ -247,10 +266,43 @@ void WebViewHost::startInit()
     const HRESULT hr = createEnv(nullptr, userData.c_str(), nullptr, handler);
     if (FAILED(hr))
         handler->Release();
+#else
+#ifdef SQR_HAS_WEBENGINE
+    if (m_initStarted)
+        return;
+    m_initStarted = true;
+
+    auto* layout = static_cast<QVBoxLayout*>(this->layout());
+    auto* view = new QWebEngineView(this);
+    // Local HTML must be able to load sibling resources (css/img/js) and
+    // remote assets (mirrors WebView2's local-file behaviour).
+    view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
+    view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, true);
+    // Keep the QTextBrowser fallback visible until the page really renders:
+    // a failed load or missing renderer process then leaves a readable page.
+    view->hide();
+    layout->addWidget(view);
+
+    connect(view, &QWebEngineView::loadFinished, this, [this, view](bool ok) {
+        if (ok) {
+            view->show();
+            hideFallback();
+        } else {
+            view->hide();
+            view->deleteLater();
+        }
+    });
+    if (m_navigateUrl.isValid())
+        view->load(m_navigateUrl);
+    else
+        view->setHtml(m_fallbackHtml);
+#endif // SQR_HAS_WEBENGINE
+#endif
 }
 
 void WebViewHost::applyBounds()
 {
+#ifdef Q_OS_WIN
     if (!m_hostHwnd)
         return;
     const qreal dpr = devicePixelRatioF();
@@ -261,6 +313,7 @@ void WebViewHost::applyBounds()
         RECT rc{0, 0, pw, ph};
         m_state->controller->put_Bounds(rc);
     }
+#endif
 }
 
 void WebViewHost::hideFallback()

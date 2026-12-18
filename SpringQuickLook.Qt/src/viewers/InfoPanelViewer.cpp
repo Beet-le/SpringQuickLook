@@ -10,9 +10,18 @@
 #include <QLocale>
 #include <QVBoxLayout>
 
+#include <cstring>
+#include <string>
+
+#ifdef Q_OS_WIN
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#else
+#include <QFileIconProvider>
+#include <QMimeDatabase>
+#include <QStorageInfo>
+#endif
 
 namespace {
 
@@ -31,10 +40,75 @@ QString formatSize(qint64 bytes)
     return QStringLiteral("%1 GB").arg(v, 0, 'f', 2);
 }
 
+#ifdef Q_OS_WIN
+
+// QImage::fromHBITMAP mishandles (flips) the 32bpp premultiplied DIB sections
+// returned by IShellItemImageFactory::GetImage, so read the pixels explicitly
+// via GetDIBits and normalize the bottom-up row order to QImage's top-down.
+QImage imageFromHBITMAP(HBITMAP bmp)
+{
+    BITMAP bm{};
+    if (!GetObjectW(bmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight == 0)
+        return {};
+    const int w = bm.bmWidth;
+    const int h = std::abs(bm.bmHeight);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = h; // positive => bottom-up rows from GetDIBits
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    QImage img(w, h, QImage::Format_ARGB32_Premultiplied);
+    HDC hdc = GetDC(nullptr);
+    const int lines = GetDIBits(hdc, bmp, 0, UINT(h), img.bits(), &bmi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    if (lines != h)
+        return {};
+
+    const int stride = img.bytesPerLine();
+    uchar* bits = img.bits();
+    QByteArray row(stride, Qt::Uninitialized);
+    for (int y = 0; y < h / 2; ++y) {
+        uchar* top = bits + y * stride;
+        uchar* bottom = bits + (h - 1 - y) * stride;
+        memcpy(row.data(), top, size_t(stride));
+        memcpy(top, bottom, size_t(stride));
+        memcpy(bottom, row.data(), size_t(stride));
+    }
+
+    // Some HBITMAP sources leave the alpha channel empty; treat them opaque.
+    bool anyAlpha = false;
+    for (int y = 0; y < h && !anyAlpha; ++y) {
+        const QRgb* line = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+        for (int x = 0; x < w; ++x) {
+            if (qAlpha(line[x]) != 0) {
+                anyAlpha = true;
+                break;
+            }
+        }
+    }
+    if (!anyAlpha) {
+        for (int y = 0; y < h; ++y) {
+            QRgb* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x)
+                line[x] |= 0xFF000000u;
+        }
+    }
+    return img;
+}
+
+#endif // Q_OS_WIN
+
 QImage shellThumbnail(const QString& path)
 {
+#ifdef Q_OS_WIN
+    // Shell APIs reject forward-slash paths; QFileInfo yields Qt paths.
+    const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
     IShellItemImageFactory* factory = nullptr;
-    HRESULT hr = SHCreateItemFromParsingName(path.toStdWString().c_str(), nullptr,
+    HRESULT hr = SHCreateItemFromParsingName(native.c_str(), nullptr,
                                              IID_IShellItemImageFactory, reinterpret_cast<void**>(&factory));
     if (SUCCEEDED(hr) && factory) {
         const SIZE size{256, 256};
@@ -42,7 +116,7 @@ QImage shellThumbnail(const QString& path)
         hr = factory->GetImage(size, SIIGBF_RESIZETOFIT, &bmp);
         factory->Release();
         if (SUCCEEDED(hr) && bmp) {
-            const QImage img = QImage::fromHBITMAP(bmp);
+            const QImage img = imageFromHBITMAP(bmp);
             DeleteObject(bmp);
             if (!img.isNull())
                 return img;
@@ -50,12 +124,19 @@ QImage shellThumbnail(const QString& path)
     }
 
     SHFILEINFOW sfi = {};
-    if (SHGetFileInfoW(path.toStdWString().c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
+    if (SHGetFileInfoW(native.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
         const QImage img = QImage::fromHICON(sfi.hIcon);
         DestroyIcon(sfi.hIcon);
         return img;
     }
     return {};
+#else
+    const QFileIconProvider provider;
+    const QIcon icon = provider.icon(QFileInfo(path));
+    if (icon.isNull())
+        return {};
+    return icon.pixmap(128, 128).toImage();
+#endif
 }
 
 } // namespace
@@ -71,9 +152,13 @@ void InfoPanelViewer::load(const QString& path)
 {
     const QFileInfo info(path);
 
+#ifdef Q_OS_WIN
     SHFILEINFOW sfi = {};
-    if (SHGetFileInfoW(path.toStdWString().c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME))
+    if (SHGetFileInfoW(QDir::toNativeSeparators(path).toStdWString().c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME))
         m_typeName = QString::fromWCharArray(sfi.szTypeName);
+#else
+    m_typeName = QMimeDatabase().mimeTypeForFile(path).comment();
+#endif
 
     if (info.isDir()) {
         const QDir dir(path);
@@ -111,12 +196,20 @@ void InfoPanelViewer::load(const QString& path)
     // Drive root: show free space.
     const QString root = info.absolutePath();
     if (info.isRoot() || QFileInfo(root).isRoot()) {
+#ifdef Q_OS_WIN
         ULARGE_INTEGER freeBytes{}, totalBytes{};
         const QString drive = info.isRoot() ? path : root;
-        if (GetDiskFreeSpaceExW(drive.toStdWString().c_str(), &freeBytes, &totalBytes, nullptr)) {
+        if (GetDiskFreeSpaceExW(QDir::toNativeSeparators(drive).toStdWString().c_str(), &freeBytes, &totalBytes, nullptr)) {
             m_extraText = Translation::format(QStringLiteral("InfoPanel_DriveSize"),
                 {formatSize(totalBytes.QuadPart), formatSize(freeBytes.QuadPart)});
         }
+#else
+        const QStorageInfo storage(info.isRoot() ? path : root);
+        if (storage.isValid() && storage.isReady()) {
+            m_extraText = Translation::format(QStringLiteral("InfoPanel_DriveSize"),
+                {formatSize(storage.bytesTotal()), formatSize(storage.bytesAvailable())});
+        }
+#endif
     }
 
     m_modifiedText = Translation::format(QStringLiteral("InfoPanel_LastModified"),

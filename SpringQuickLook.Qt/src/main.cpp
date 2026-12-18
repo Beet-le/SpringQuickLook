@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QProcess>
@@ -16,6 +17,25 @@
 
 int main(int argc, char* argv[])
 {
+#ifndef Q_OS_WIN
+    // Qt 6.4 Multimedia is fragile on Linux: the GStreamer backend crashes
+    // when system plugins are missing, and the FFmpeg backend falls back to
+    // non-VAAPI hardware devices (Vulkan/CUDA/VDPAU) whose frames it cannot
+    // convert (SIGFPE inside av_hwframe_transfer_data). Pin the FFmpeg
+    // backend and force software decoding so previews behave the same on
+    // every setup.
+    if (qEnvironmentVariableIsEmpty("QT_MEDIA_BACKEND"))
+        qputenv("QT_MEDIA_BACKEND", "ffmpeg");
+    qputenv("VK_ICD_FILENAMES", "/dev/null");
+    qputenv("VK_DRIVER_FILES", "/dev/null");
+    qputenv("CUDA_VISIBLE_DEVICES", "");
+    qputenv("VDPAU_DRIVER", "nonexistent");
+    qputenv("LIBVA_DRIVER_NAME", "nonexistent");
+#endif
+#ifdef SQR_HAS_WEBENGINE
+    // Qt WebEngine needs shared OpenGL contexts; must be set before QApplication.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+#endif
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("SpringQuickLook.Qt"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
@@ -28,7 +48,14 @@ int main(int argc, char* argv[])
     const QStringList args = QApplication::arguments();
     QString filePath;
     for (int i = 1; i < args.size(); ++i) {
-        if (!args.at(i).startsWith(QLatin1Char('/'))) {
+#ifdef Q_OS_WIN
+        if (!args.at(i).startsWith(QLatin1Char('/')))
+#else
+        // POSIX absolute paths start with '/', so only skip '-' switches and
+        // the autostart marker written by the .desktop entry.
+        if (!args.at(i).startsWith(QLatin1Char('-')) && args.at(i) != QLatin1String("/autorun"))
+#endif
+        {
             filePath = args.at(i);
             break;
         }
@@ -36,7 +63,7 @@ int main(int argc, char* argv[])
     // Relative CLI paths resolve against the caller's intent, not our CWD;
     // ::{CLSID} shell virtual paths must stay untouched.
     if (!filePath.isEmpty() && !filePath.startsWith(QLatin1String("::")))
-        filePath = QFileInfo(filePath).absoluteFilePath();
+        filePath = QDir::toNativeSeparators(QFileInfo(filePath).absoluteFilePath());
 
     if (!SingleInstance::tryAcquire()) {
         SingleInstance::sendToPrimary(QStringLiteral("TOGGLE"), filePath);

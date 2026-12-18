@@ -12,12 +12,15 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QTimer>
 #include <QUrl>
 
+#ifdef Q_OS_WIN
 #include <windows.h>
 #include <objbase.h>
 #include <psapi.h>
+#endif
 
 #include <exception>
 
@@ -35,12 +38,27 @@ void logLine(const QString& msg)
 
 QString memoryString()
 {
+#ifdef Q_OS_WIN
     PROCESS_MEMORY_COUNTERS pmc{};
     if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
         return QStringLiteral("ws=? private=?");
     return QStringLiteral("ws=%1MB private=%2MB")
         .arg(pmc.WorkingSetSize / (1024 * 1024))
         .arg(pmc.PagefileUsage / (1024 * 1024));
+#else
+    qint64 rssKb = 0;
+    QFile status(QStringLiteral("/proc/self/status"));
+    if (status.open(QIODevice::ReadOnly)) {
+        const QList<QByteArray> lines = status.readAll().split('\n');
+        for (const QByteArray& line : lines) {
+            if (line.startsWith("VmRSS:")) {
+                rssKb = line.mid(6).trimmed().split(' ').value(0).toLongLong();
+                break;
+            }
+        }
+    }
+    return QStringLiteral("rss=%1MB").arg(rssKb / 1024);
+#endif
 }
 
 // Windows paths are case-insensitive; Explorer and CLI may disagree on casing.
@@ -50,7 +68,11 @@ bool samePath(const QString& a, const QString& b)
         return false;
     const QString ca = QDir::cleanPath(QDir::fromNativeSeparators(a));
     const QString cb = QDir::cleanPath(QDir::fromNativeSeparators(b));
+#ifdef Q_OS_WIN
     return ca.compare(cb, Qt::CaseInsensitive) == 0;
+#else
+    return ca == cb;
+#endif
 }
 
 } // namespace
@@ -58,7 +80,9 @@ bool samePath(const QString& a, const QString& b)
 void LoadWorker::load(IViewer* viewer, const QString& path)
 {
     // Some viewers use shell COM (thumbnails, icons); this thread needs an STA.
+#ifdef Q_OS_WIN
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+#endif
     bool ok = true;
     QString error;
     try {
@@ -70,8 +94,10 @@ void LoadWorker::load(IViewer* viewer, const QString& path)
         ok = false;
         error = QStringLiteral("未知加载错误");
     }
+#ifdef Q_OS_WIN
     if (SUCCEEDED(hr))
         CoUninitialize();
+#endif
     emit loaded(ok, error);
 }
 
@@ -93,6 +119,8 @@ WindowManager::WindowManager(QObject* parent)
 
 WindowManager::~WindowManager()
 {
+    if (m_cancelFlag)
+        m_cancelFlag->store(true);
     m_loadThread.quit();
     m_loadThread.wait();
     m_selectionThread.quit();
@@ -119,6 +147,8 @@ void WindowManager::close()
 {
     if (m_window)
         m_window->hide();
+    if (m_cancelFlag)
+        m_cancelFlag->store(true);
     m_currentPath.clear();
     m_pendingPreviewPath.clear();
     // While a load is in flight the viewer must stay alive until onLoaded().
@@ -157,10 +187,17 @@ void WindowManager::runAndClose()
         return;
     }
 
+#ifdef Q_OS_WIN
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     if (pid != GetCurrentProcessId())
         return;
+#else
+    // Mirror the Windows foreground check: keys pressed in another app must
+    // not open our preview file.
+    if (!m_window->isActiveWindow())
+        return;
+#endif
 
     if (!m_currentPath.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_currentPath));
@@ -171,16 +208,18 @@ void WindowManager::onForegroundChanged()
 {
     // CloseOnLostFocus: Win32 foreground tracking instead of QWidget activation —
     // tool windows do not always surface QEvent::WindowDeactivate on Windows.
-    if (!m_window || !m_window->isVisible() || m_loading)
+    if (!m_window || !m_window->isVisible() || m_loading || m_window->isPinned())
         return;
     if (!Settings::getBool(QStringLiteral("CloseOnLostFocus"), false))
         return;
+#ifdef Q_OS_WIN
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     if (pid != GetCurrentProcessId()) {
         logLine(QStringLiteral("foreground left -> close"));
         close();
     }
+#endif
 }
 
 void WindowManager::doToggle(const QString& path)
@@ -201,7 +240,26 @@ void WindowManager::requestSelection(bool forSwitch)
         return;
     m_pendingToggle = !forSwitch;
     m_pendingSwitch = forSwitch;
+#ifdef Q_OS_WIN
     QMetaObject::invokeMethod(m_selectionWorker, &SelectionWorker::fetch, Qt::QueuedConnection);
+#else
+    // QClipboard can only be read on the GUI thread, so fetch the selection
+    // synchronously and keep the same asynchronous hand-off to
+    // onSelectionReady() as the worker thread on Windows. Arrow-key switching
+    // cycles through all files on the clipboard's file list.
+    if (forSwitch && m_window && m_window->isVisible()) {
+        const QStringList paths = NativeSelection::currentSelectionList();
+        if (paths.size() > 1) {
+            const int idx = paths.indexOf(m_currentPath);
+            const QString next = paths.at((idx + 1) % paths.size());
+            QMetaObject::invokeMethod(this, [this, next] { onSelectionReady(next); },
+                                      Qt::QueuedConnection);
+            return;
+        }
+    }
+    const QString path = NativeSelection::currentSelection();
+    QMetaObject::invokeMethod(this, [this, path] { onSelectionReady(path); }, Qt::QueuedConnection);
+#endif
 }
 
 void WindowManager::onSelectionReady(const QString& path)
@@ -221,6 +279,10 @@ void WindowManager::beginPreview(const QString& path, bool force)
     if (path.isEmpty())
         return;
     if (m_loading) {
+        // Supersede the in-flight load so slow conversions abort promptly
+        // instead of making the new selection wait behind them.
+        if (m_cancelFlag)
+            m_cancelFlag->store(true);
         m_pendingPreviewPath = path;
         m_pendingPreviewForce = force;
         logLine(QStringLiteral("beginPreview queued path=%1 force=%2")
@@ -243,6 +305,9 @@ void WindowManager::beginPreview(const QString& path, bool force)
     TelemetryService::instance().recordPreview(path);
     m_viewer = ViewerRegistry::findMatch(path);
     m_ctx = ViewerContext{};
+    m_cancelFlag = std::make_shared<std::atomic_bool>(false);
+    const std::shared_ptr<std::atomic_bool> cancelFlag = m_cancelFlag;
+    m_ctx.isCancelled = [cancelFlag] { return cancelFlag->load(); };
     m_ctx.onStatus = [this](const QString& message) {
         QMetaObject::invokeMethod(m_window, [this, message] {
             if (m_window)
@@ -250,10 +315,12 @@ void WindowManager::beginPreview(const QString& path, bool force)
         }, Qt::QueuedConnection);
     };
     m_viewer->prepare(path, m_ctx);
+    m_ctx.path = path;
     if (m_ctx.title.isEmpty())
         m_ctx.title = info.fileName();
 
     if (!m_window) {
+        m_pendingForget = false;
         m_window = new PreviewWindow;
         connect(m_window, &PreviewWindow::closed, this, &WindowManager::onWindowClosed);
         connect(m_window, &PreviewWindow::openRequested, this, [this] {
@@ -261,6 +328,9 @@ void WindowManager::beginPreview(const QString& path, bool force)
                 QDesktopServices::openUrl(QUrl::fromLocalFile(m_currentPath));
             close();
         });
+        connect(m_window, &PreviewWindow::openWithRequested, this, &WindowManager::openWithCurrent);
+        connect(m_window, &PreviewWindow::reloadRequested, this, &WindowManager::reload);
+        connect(m_window, &PreviewWindow::forgetRequested, this, &WindowManager::forgetCurrentWindow);
     }
     m_window->prepareShow(m_ctx);
 
@@ -274,6 +344,7 @@ void WindowManager::beginPreview(const QString& path, bool force)
 void WindowManager::onLoaded(bool ok, const QString& error)
 {
     m_loading = false;
+    m_cancelFlag.reset();
     logLine(QStringLiteral("onLoaded ok=%1 visible=%2 current=%3 error=%4")
                 .arg(ok ? QStringLiteral("1") : QStringLiteral("0"),
                      (m_window && m_window->isVisible()) ? QStringLiteral("1")
@@ -285,8 +356,10 @@ void WindowManager::onLoaded(bool ok, const QString& error)
 
     const QString pendingPath = m_pendingPreviewPath;
     const bool pendingForce = m_pendingPreviewForce;
+    const bool pendingForget = m_pendingForget;
     m_pendingPreviewPath.clear();
     m_pendingPreviewForce = false;
+    m_pendingForget = false;
 
     // Stale load: the window was closed while loading.
     const bool stale = !m_window || !m_window->isVisible() || m_currentPath.isEmpty();
@@ -331,15 +404,77 @@ void WindowManager::onLoaded(bool ok, const QString& error)
         return;
     }
     m_window->setContent(content);
+    if (pendingForget)
+        forgetCurrentWindow();
 }
 
 void WindowManager::onWindowClosed()
 {
     m_currentPath.clear();
     m_pendingPreviewPath.clear();
+    m_pendingForget = false;
     if (!m_loading)
         unloadViewer();
     scheduleWorkingSetTrim();
+}
+
+// C# ViewWindowManager.ForgetCurrentWindow: detach the pinned window from the
+// manager so it stays open on its own and the next preview gets a fresh window.
+void WindowManager::forgetCurrentWindow()
+{
+    if (!m_window)
+        return;
+    if (m_loading) {
+        m_pendingForget = true;
+        return;
+    }
+    PreviewWindow* old = m_window;
+    IViewer* oldViewer = m_viewer;
+    logLine(QStringLiteral("forgetCurrentWindow path=%1").arg(m_currentPath));
+    old->disconnect(this);
+    old->setAttribute(Qt::WA_DeleteOnClose, true);
+    m_window = nullptr;
+    m_viewer = nullptr;
+    m_currentPath.clear();
+    m_pendingPreviewPath.clear();
+    m_pendingPreviewForce = false;
+
+    connect(old, &PreviewWindow::closed, this, [oldViewer] {
+        if (oldViewer) {
+            oldViewer->cleanup();
+            delete oldViewer;
+        }
+    });
+    connect(old, &PreviewWindow::openRequested, this, [old] {
+        if (!old->filePath().isEmpty())
+            QDesktopServices::openUrl(QUrl::fromLocalFile(old->filePath()));
+        old->close();
+    });
+    connect(old, &PreviewWindow::openWithRequested, this, [this, old] {
+        openWithPath(old->filePath());
+    });
+    scheduleWorkingSetTrim();
+}
+
+void WindowManager::openWithCurrent()
+{
+    openWithPath(m_currentPath);
+}
+
+void WindowManager::openWithPath(const QString& path)
+{
+    if (path.isEmpty())
+        return;
+    const QFileInfo fi(path);
+#ifdef Q_OS_WIN
+    // C# ShareHelper.ShowRunWithUI
+    QProcess::startDetached(QStringLiteral("rundll32.exe"),
+                            { QStringLiteral("shell32.dll,OpenAs_RunDLL"),
+                              QDir::toNativeSeparators(fi.absoluteFilePath()) });
+#else
+    // Linux desktops have no "Open with" dialog; reveal the file's folder.
+    QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+#endif
 }
 
 void WindowManager::scheduleWorkingSetTrim()
@@ -349,7 +484,9 @@ void WindowManager::scheduleWorkingSetTrim()
     QTimer::singleShot(250, this, [this] {
         if (m_loading || (m_window && m_window->isVisible()))
             return;
+#ifdef Q_OS_WIN
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+#endif
         logLine(QStringLiteral("trim %1").arg(memoryString()));
     });
 }
@@ -373,6 +510,7 @@ void WindowManager::showFallback()
     m_viewer = fallback;
     m_ctx = ViewerContext{};
     fallback->prepare(m_currentPath, m_ctx);
+    m_ctx.path = m_currentPath;
     if (m_ctx.title.isEmpty())
         m_ctx.title = QFileInfo(m_currentPath).fileName();
     try {

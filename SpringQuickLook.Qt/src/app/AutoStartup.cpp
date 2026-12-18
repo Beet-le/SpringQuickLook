@@ -4,12 +4,20 @@
 #include <QDir>
 #include <QFileInfo>
 
+#ifdef Q_OS_WIN
 #include <windows.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <objbase.h>
+#else
+#include <QFile>
+#include <QStandardPaths>
+#include <QTextStream>
+#endif
 
 namespace {
+
+#ifdef Q_OS_WIN
 
 QString shortcutPath()
 {
@@ -25,6 +33,17 @@ QString shortcutPath()
     return startup + QStringLiteral("/SpringQuickLook.Qt.lnk");
 }
 
+#else
+
+// XDG autostart entry (~/.config/autostart/*.desktop).
+QString shortcutPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/autostart/SpringQuickLook.Qt.desktop");
+}
+
+#endif
+
 } // namespace
 
 namespace AutoStartup {
@@ -38,6 +57,7 @@ bool create()
 {
     remove();
 
+#ifdef Q_OS_WIN
     IShellLinkW* link = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_IShellLinkW, reinterpret_cast<void**>(&link));
@@ -58,6 +78,23 @@ bool create()
     }
     link->Release();
     return ok;
+#else
+    const QString path = shortcutPath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    const QString exe = QCoreApplication::applicationFilePath().replace(QLatin1Char('"'),
+                                                                         QStringLiteral("\\\""));
+    QTextStream out(&f);
+    out << "[Desktop Entry]\n"
+        << "Type=Application\n"
+        << "Name=SpringQuickLook\n"
+        << "Comment=Quick file preview\n"
+        << "Exec=\"" << exe << "\" /autorun\n"
+        << "X-GNOME-Autostart-enabled=true\n";
+    return true;
+#endif
 }
 
 bool remove()

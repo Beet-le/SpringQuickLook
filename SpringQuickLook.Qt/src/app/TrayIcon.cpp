@@ -6,6 +6,7 @@
 #include "app/Updater.h"
 
 #include <QDesktopServices>
+#include <QGuiApplication>
 #include <QSettings>
 #include <QUrl>
 
@@ -13,9 +14,18 @@ namespace {
 
 bool systemUsesDarkTheme()
 {
+#ifdef Q_OS_WIN
     QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
                   QSettings::NativeFormat);
     return reg.value(QStringLiteral("AppsUseLightTheme"), 1).toInt() == 0;
+#else
+    const QString forced = qEnvironmentVariable("SPRINGQUICKLOOK_THEME");
+    if (forced.compare(QLatin1String("light"), Qt::CaseInsensitive) == 0)
+        return false;
+    if (forced.compare(QLatin1String("dark"), Qt::CaseInsensitive) == 0)
+        return true;
+    return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
+#endif
 }
 
 } // namespace

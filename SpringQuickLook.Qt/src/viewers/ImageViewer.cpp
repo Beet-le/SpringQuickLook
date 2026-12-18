@@ -13,10 +13,14 @@
 #include <QSet>
 #include <QSvgRenderer>
 #include <QTimer>
+#include <QTransform>
 #include <QWheelEvent>
 
+#ifdef Q_OS_WIN
 #include <windows.h>
 #include <wincodec.h>
+#include <propvarutil.h>
+#endif
 
 #include <stdexcept>
 #include <utility>
@@ -40,6 +44,7 @@ const QSet<QString>& imageExtensions()
 // (webp/avif/heic via installed system codecs). Dependency-free.
 QImage wicDecode(const QString& path)
 {
+#ifdef Q_OS_WIN
     IWICImagingFactory* factory = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_IWICImagingFactory, reinterpret_cast<void**>(&factory));
@@ -53,6 +58,30 @@ QImage wicDecode(const QString& path)
     if (SUCCEEDED(hr) && decoder) {
         IWICBitmapFrameDecode* frame = nullptr;
         if (SUCCEEDED(decoder->GetFrame(0, &frame)) && frame) {
+            // WIC decoders ignore EXIF orientation; QImageReader applies it via
+            // setAutoTransform, so the fallback path must apply it explicitly.
+            UINT exifOrientation = 1;
+            IWICMetadataQueryReader* query = nullptr;
+            if (SUCCEEDED(frame->GetMetadataQueryReader(&query)) && query) {
+                static const wchar_t* const kOrientationPaths[] = {
+                    L"/app1/ifd/{ushort=274}",
+                    L"/ifd/{ushort=274}",
+                    L"/{ushort=274}",
+                };
+                for (const wchar_t* prop : kOrientationPaths) {
+                    PROPVARIANT var;
+                    PropVariantInit(&var);
+                    const HRESULT qhr = query->GetMetadataByName(prop, &var);
+                    if (SUCCEEDED(qhr) && var.vt == VT_UI2) {
+                        exifOrientation = var.uiVal;
+                        PropVariantClear(&var);
+                        break;
+                    }
+                    PropVariantClear(&var);
+                }
+                query->Release();
+            }
+
             IWICFormatConverter* converter = nullptr;
             if (SUCCEEDED(factory->CreateFormatConverter(&converter)) && converter) {
                 if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
@@ -62,8 +91,18 @@ QImage wicDecode(const QString& path)
                     converter->GetSize(&w, &h);
                     if (w > 0 && h > 0) {
                         QImage img(int(w), int(h), QImage::Format_ARGB32);
-                        if (SUCCEEDED(converter->CopyPixels(nullptr, w * 4, w * h * 4, img.bits())))
-                            result = img;
+                        if (SUCCEEDED(converter->CopyPixels(nullptr, w * 4, w * h * 4, img.bits()))) {
+                            switch (exifOrientation) {
+                            case 2: result = img.mirrored(true, false); break;
+                            case 3: result = img.transformed(QTransform().rotate(180)); break;
+                            case 4: result = img.mirrored(false, true); break;
+                            case 5: result = img.transformed(QTransform().rotate(90)).mirrored(true, false); break;
+                            case 6: result = img.transformed(QTransform().rotate(90)); break;
+                            case 7: result = img.transformed(QTransform().rotate(270)).mirrored(true, false); break;
+                            case 8: result = img.transformed(QTransform().rotate(270)); break;
+                            default: result = img; break;
+                            }
+                        }
                     }
                 }
                 converter->Release();
@@ -74,6 +113,10 @@ QImage wicDecode(const QString& path)
     }
     factory->Release();
     return result;
+#else
+    Q_UNUSED(path);
+    return {};
+#endif
 }
 
 // Zoomable / pannable image canvas. Supports multi-frame APNG playback on a

@@ -7,10 +7,11 @@
 
 struct WvState;
 
-// Embeds a Microsoft Edge WebView2 control into a Qt widget through a native
-// child HWND. WebView2Loader.dll is loaded dynamically; a Qt-own QTextBrowser
-// renders the same HTML immediately (and permanently when the runtime is
-// missing), so the preview never shows a blank pane.
+// Embeds a browser engine into a Qt widget: Microsoft Edge WebView2 through a
+// native child HWND on Windows, Qt WebEngine on other platforms (when built
+// with it). A Qt-own QTextBrowser renders the same HTML immediately (and
+// permanently when the engine is missing), so the preview never shows a blank
+// pane.
 class WebViewHost : public QWidget
 {
 public:

@@ -18,11 +18,15 @@ QString findGit()
     if (!found.isEmpty())
         return found;
     // Common install locations when PATH does not carry git.
-    const QStringList candidates = {
+    QStringList candidates = {
         QStringLiteral("C:/Program Files/Git/cmd/git.exe"),
         QStringLiteral("C:/Program Files (x86)/Git/cmd/git.exe"),
         QDir::homePath() + QStringLiteral("/scoop/apps/git/current/cmd/git.exe"),
     };
+#ifndef Q_OS_WIN
+    candidates = {QStringLiteral("/usr/bin/git"), QStringLiteral("/usr/local/bin/git"),
+                  QStringLiteral("/bin/git")};
+#endif
     for (const QString& c : candidates)
         if (QFileInfo::exists(c))
             return c;
@@ -137,7 +141,7 @@ QWidget* GitViewer::createWidget(const QString& path, ViewerContext& ctx)
 
     if (m_gitExe.isEmpty()) {
         browser->setHtml(QStringLiteral(
-            "<p style='margin:24px;'>\u672a\u627e\u5230 git.exe\uff0c\u65e0\u6cd5\u8bfb\u53d6\u4ed3\u5e93\u4fe1\u606f\u3002"
+            "<p style='margin:24px;'>\u672a\u627e\u5230 git\uff0c\u65e0\u6cd5\u8bfb\u53d6\u4ed3\u5e93\u4fe1\u606f\u3002"
             "<br/>\u8bf7\u5b89\u88c5 Git \u5e76\u786e\u4fdd\u5176\u5728 PATH \u4e2d\u3002</p>"));
         return browser;
     }

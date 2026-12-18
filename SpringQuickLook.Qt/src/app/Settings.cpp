@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QStandardPaths>
 #include <QTextStream>
 
 namespace {
@@ -63,7 +64,13 @@ QString localDataPath()
 {
     if (isPortable())
         return QCoreApplication::applicationDirPath() + QStringLiteral("/UserData/");
+#ifdef Q_OS_WIN
     return qEnvironmentVariable("APPDATA") + QStringLiteral("/pooi.moe/SpringQuickLook/");
+#else
+    // Follow the XDG base directory spec (~/.local/share by default).
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/pooi.moe/SpringQuickLook/");
+#endif
 }
 
 QVariant get(const QString& id, const QVariant& failsafe, const QString& domain)

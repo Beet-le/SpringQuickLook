@@ -1,12 +1,15 @@
 #include "viewers/ArchiveViewer.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QIcon>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTreeWidget>
 
@@ -176,9 +179,31 @@ void ArchiveViewer::loadZip(const QString& path)
 void ArchiveViewer::loadWithBsdtar(const QString& path)
 {
     // bsdtar (libarchive) understands 7z/rar/tar/gz/xz/zstd/cab listings.
+    QString program = QStringLiteral("tar");
+    bool bsdtarStyle = true; // Windows System32 tar is bsdtar
+#ifndef Q_OS_WIN
+    // Prefer a bundled bsdtar next to the executable, then a system bsdtar;
+    // GNU tar understands only the tar family and has another column layout.
+    const QString bundled = QCoreApplication::applicationDirPath() + QStringLiteral("/bsdtar");
+    const QString systemBsdtar = QStandardPaths::findExecutable(QStringLiteral("bsdtar"));
+    if (QFileInfo(bundled).isExecutable())
+        program = bundled;
+    else if (!systemBsdtar.isEmpty())
+        program = systemBsdtar;
+    else
+        bsdtarStyle = false;
+#endif
     QProcess tar;
-    tar.setProgram(QStringLiteral("tar"));
+    tar.setProgram(program);
+#ifdef Q_OS_WIN
     tar.setArguments({QStringLiteral("-tvf"), QDir::toNativeSeparators(path)});
+#else
+    // Pin the C locale so the date column stays parseable.
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    tar.setProcessEnvironment(env);
+    tar.setArguments({QStringLiteral("-tvf"), path});
+#endif
     tar.start();
     if (!tar.waitForStarted(3000) || !tar.waitForFinished(20000) || tar.exitCode() != 0)
         throw std::runtime_error("cannot list archive");
@@ -188,11 +213,17 @@ void ArchiveViewer::loadWithBsdtar(const QString& path)
     if (text.contains(QChar(0xFFFD)))
         text = QString::fromLocal8Bit(raw);
 
-    // "-tvf" rows look like: "-rw-rw-rw- 0 0 0 7 Nov 13 16:05 name"
+    // bsdtar "-tvf" rows look like: "-rw-rw-rw- 0 0 0 7 Nov 13 16:05 name"
     // (mode links user group size date date date name; date is 3 tokens in
     // both C and localized formats).
-    static const QRegularExpression row(
+    static const QRegularExpression bsdtarRow(
         QStringLiteral(R"(^(\S+)\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.*)$)"));
+    // GNU tar (LC_ALL=C) rows look like:
+    // "-rw-r--r-- root/root 7 2024-01-01 12:00 name"
+    // (mode owner/group size date time name).
+    static const QRegularExpression gnuTarRow(
+        QStringLiteral(R"(^(\S+)\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.*)$)"));
+    const QRegularExpression& row = bsdtarStyle ? bsdtarRow : gnuTarRow;
 
     const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     for (const QString& line : lines) {
@@ -237,6 +268,12 @@ QWidget* ArchiveViewer::createWidget(const QString& path, ViewerContext& ctx)
         "QTreeWidget { background: #ffffff; border: none; }"
         "QHeaderView::section { background: #f0f0f0; border: none; padding: 4px; }"));
 
+    // QStyle::standardIcon() costs ~20ms per call on the Windows 11 style; a
+    // large archive with thousands of entries froze the UI when resolved per
+    // row, so resolve the two stock icons once up front.
+    const QIcon dirIcon = tree->style()->standardIcon(QStyle::SP_DirIcon);
+    const QIcon fileIcon = tree->style()->standardIcon(QStyle::SP_FileIcon);
+
     QHash<QString, QTreeWidgetItem*> dirNodes;
     std::function<QTreeWidgetItem*(const QString&)> ensureDir;
     ensureDir = [&](const QString& dirPath) -> QTreeWidgetItem* {
@@ -251,7 +288,7 @@ QWidget* ArchiveViewer::createWidget(const QString& path, ViewerContext& ctx)
         QTreeWidgetItem* parent = ensureDir(parentPath);
         auto* node = new QTreeWidgetItem(parent ? parent : tree->invisibleRootItem());
         node->setText(0, folderName);
-        node->setIcon(0, tree->style()->standardIcon(QStyle::SP_DirIcon));
+        node->setIcon(0, dirIcon);
         dirNodes.insert(dirPath, node);
         return node;
     };
@@ -276,7 +313,7 @@ QWidget* ArchiveViewer::createWidget(const QString& path, ViewerContext& ctx)
             item->setText(1, formatSize(entry.size));
         if (entry.hasSizes && entry.compressed > 0)
             item->setText(2, formatSize(entry.compressed));
-        item->setIcon(0, tree->style()->standardIcon(QStyle::SP_FileIcon));
+        item->setIcon(0, fileIcon);
     }
 
     tree->expandToDepth(0);

@@ -1,3 +1,7 @@
+#include <QtGlobal>
+
+#ifdef Q_OS_WIN
+
 #include "app/NativeSelection.h"
 
 #include "app/Settings.h"
@@ -110,6 +114,12 @@ QString currentSelection()
     return resolveShortcut(path);
 }
 
+QStringList currentSelectionList()
+{
+    const QString path = currentSelection();
+    return path.isEmpty() ? QStringList() : QStringList{path};
+}
+
 } // namespace NativeSelection
 
 void SelectionWorker::fetch()
@@ -135,3 +145,110 @@ void SelectionWorker::fetch()
              .arg(QString::fromWCharArray(cls), path));
     emit ready(path);
 }
+
+#else // !Q_OS_WIN
+
+#include "app/NativeSelection.h"
+
+#include <QClipboard>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QMimeData>
+#include <QUrl>
+
+namespace {
+
+// GNOME-family file managers (Nautilus, Nemo, Caja) put copied files on the
+// clipboard as "copy\nfile:///path1\nfile:///path2" under this mimetype
+// (older Nautilus used x-special/nautilus-clipboard).
+QStringList fromGnomeCopiedFiles(const QByteArray& raw)
+{
+    QStringList result;
+    const QStringList lines = QString::fromUtf8(raw).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString& line : lines) {
+        const QString t = line.trimmed();
+        if (t.startsWith(QLatin1String("file://"))) {
+            const QString local = QUrl(t).toLocalFile();
+            if (!local.isEmpty() && QFileInfo(local).exists())
+                result.append(local);
+        }
+    }
+    return result;
+}
+
+QStringList clipboardPaths(const QMimeData* mime)
+{
+    // GNOME-family file managers.
+    for (const QString& format : {QStringLiteral("x-special/gnome-copied-files"),
+                                  QStringLiteral("x-special/nautilus-clipboard")}) {
+        if (mime->hasFormat(format)) {
+            const QStringList paths = fromGnomeCopiedFiles(mime->data(format));
+            if (!paths.isEmpty())
+                return paths;
+        }
+    }
+
+    // KDE/Klipper and most others expose copied files as text/uri-list.
+    QStringList urls;
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile() && QFileInfo::exists(url.toLocalFile()))
+            urls.append(url.toLocalFile());
+    }
+    if (!urls.isEmpty())
+        return urls;
+
+    // Plain-text absolute path (copied from a terminal or via "Copy as path").
+    QString text = mime->text().trimmed();
+    if (text.size() > 2 && text.startsWith(QLatin1Char('"')) && text.endsWith(QLatin1Char('"')))
+        text = text.mid(1, text.size() - 2);
+    if (!text.isEmpty() && !text.contains(QLatin1Char('\n')) && QFileInfo::exists(text))
+        return {text};
+
+    return {};
+}
+
+} // namespace
+
+// Other platforms have no Explorer-style shell API to read the selection.
+// Instead, preview targets a file copied in a file manager (or a path copied
+// from a terminal): Ctrl+C, then Space toggles the preview; arrow keys cycle
+// through multiple copied files. currentSelection() must be called on the GUI
+// thread (QClipboard is not thread-safe).
+namespace NativeSelection {
+
+bool init()
+{
+    return true;
+}
+
+FocusedWindowType focusedWindowType()
+{
+    return FocusedWindowType::Invalid;
+}
+
+QStringList currentSelectionList()
+{
+    const QClipboard* cb = QGuiApplication::clipboard();
+    if (!cb)
+        return {};
+    const QMimeData* mime = cb->mimeData();
+    if (!mime)
+        return {};
+    return clipboardPaths(mime);
+}
+
+QString currentSelection()
+{
+    return currentSelectionList().value(0);
+}
+
+} // namespace NativeSelection
+
+void SelectionWorker::fetch()
+{
+    // Not used on this platform: WindowManager::requestSelection reads the
+    // clipboard directly on the GUI thread.
+    emit ready(QString());
+}
+
+#endif // Q_OS_WIN

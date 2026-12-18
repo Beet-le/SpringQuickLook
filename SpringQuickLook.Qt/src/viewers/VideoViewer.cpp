@@ -1,3 +1,7 @@
+#include <QtGlobal>
+
+#ifdef Q_OS_WIN
+
 #include "viewers/VideoViewer.h"
 
 #include "app/Settings.h"
@@ -855,3 +859,206 @@ QWidget* VideoViewer::createWidget(const QString& path, ViewerContext& ctx)
     Q_UNUSED(ctx);
     return new VideoPlayerWidget(path);
 }
+
+#else // !Q_OS_WIN
+
+#include "viewers/VideoViewer.h"
+
+#include <QAudioOutput>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMediaPlayer>
+#include <QSet>
+#include <QSlider>
+#include <QStyle>
+#include <QToolButton>
+#include <QUrl>
+#include <QVideoWidget>
+#include <QVBoxLayout>
+
+namespace {
+
+const QSet<QString>& mediaExtensions()
+{
+    static const QSet<QString> exts = {
+        QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("avi"),
+        QStringLiteral("mov"), QStringLiteral("wmv"), QStringLiteral("flv"),
+        QStringLiteral("webm"), QStringLiteral("m4v"), QStringLiteral("mpg"),
+        QStringLiteral("mpeg"), QStringLiteral("ts"), QStringLiteral("m2ts"),
+        QStringLiteral("mp3"), QStringLiteral("wav"), QStringLiteral("flac"),
+        QStringLiteral("m4a"), QStringLiteral("aac"), QStringLiteral("ogg"),
+        QStringLiteral("wma"),
+    };
+    return exts;
+}
+
+QString formatTime(qint64 ms)
+{
+    const qint64 totalSec = qMax<qint64>(0, ms) / 1000;
+    return QStringLiteral("%1:%2")
+        .arg(totalSec / 60, 2, 10, QLatin1Char('0'))
+        .arg(totalSec % 60, 2, 10, QLatin1Char('0'));
+}
+
+// Qt Multimedia player mirroring the Windows DirectShow preview: autoplay
+// loop, play/pause button, seek bar, volume and time readout.
+class VideoPlayerWidget : public QWidget
+{
+public:
+    explicit VideoPlayerWidget(const QString& path, QWidget* parent = nullptr)
+        : QWidget(parent)
+    {
+        auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+
+        m_video = new QVideoWidget(this);
+        m_video->setMinimumHeight(120);
+        m_video->setStyleSheet(QStringLiteral("background: #000000;"));
+        layout->addWidget(m_video, 1);
+
+        auto* bar = new QWidget(this);
+        bar->setObjectName(QStringLiteral("videoBar"));
+        bar->setAttribute(Qt::WA_StyledBackground, true);
+        bar->setFixedHeight(40);
+        bar->setStyleSheet(QStringLiteral("QWidget#videoBar { background: #2b2b2b; }"));
+        auto* barLayout = new QHBoxLayout(bar);
+        barLayout->setContentsMargins(8, 0, 8, 0);
+        barLayout->setSpacing(8);
+
+        m_playBtn = new QToolButton(bar);
+        m_playBtn->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+        m_playBtn->setFixedSize(32, 28);
+        m_playBtn->setStyleSheet(QStringLiteral(
+            "QToolButton { color: #f0f0f0; background: transparent; border: none; }"));
+        barLayout->addWidget(m_playBtn);
+
+        m_slider = new QSlider(Qt::Horizontal, bar);
+        m_slider->setRange(0, 1000);
+        barLayout->addWidget(m_slider, 1);
+
+        m_time = new QLabel(QStringLiteral("00:00 / 00:00"), bar);
+        m_time->setStyleSheet(QStringLiteral("color: #d0d0d0; background: transparent;"));
+        barLayout->addWidget(m_time);
+
+        m_volume = new QSlider(Qt::Horizontal, bar);
+        m_volume->setFixedWidth(80);
+        m_volume->setRange(0, 100);
+        m_volume->setValue(80);
+        barLayout->addWidget(m_volume);
+
+        layout->addWidget(bar);
+
+        m_player = new QMediaPlayer(this);
+        m_audio = new QAudioOutput(this);
+        m_player->setAudioOutput(m_audio);
+        m_player->setVideoOutput(m_video);
+        m_audio->setVolume(0.8f);
+
+        connect(m_playBtn, &QToolButton::clicked, this, [this] { togglePlay(); });
+        connect(m_slider, &QSlider::sliderPressed, this, [this] { m_userSeeking = true; });
+        connect(m_slider, &QSlider::sliderReleased, this, [this] {
+            m_userSeeking = false;
+            if (m_duration > 0)
+                m_player->setPosition(m_duration * m_slider->value() / 1000);
+        });
+        connect(m_volume, &QSlider::valueChanged, this, [this](int v) {
+            m_audio->setVolume(v / 100.0f);
+        });
+        connect(m_player, &QMediaPlayer::durationChanged, this, [this](qint64 duration) {
+            m_duration = duration;
+            updateTimeLabel();
+        });
+        connect(m_player, &QMediaPlayer::positionChanged, this, [this](qint64 position) {
+            m_position = position;
+            if (!m_userSeeking && m_duration > 0) {
+                m_slider->blockSignals(true);
+                m_slider->setValue(int(position * 1000 / m_duration));
+                m_slider->blockSignals(false);
+            }
+            updateTimeLabel();
+        });
+        connect(m_player, &QMediaPlayer::playbackStateChanged, this,
+                [this](QMediaPlayer::PlaybackState state) {
+                    m_playBtn->setIcon(style()->standardIcon(
+                        state == QMediaPlayer::PlayingState ? QStyle::SP_MediaPause
+                                                            : QStyle::SP_MediaPlay));
+                });
+        connect(m_player, &QMediaPlayer::errorOccurred, this,
+                [this](QMediaPlayer::Error, const QString&) { showPlaybackError(); });
+
+        m_player->setLoops(QMediaPlayer::Infinite);
+        m_player->setSource(QUrl::fromLocalFile(path));
+        // Preview semantics: start playing as soon as the first frame exists.
+        m_player->play();
+    }
+
+    ~VideoPlayerWidget() override
+    {
+        m_player->stop();
+    }
+
+private:
+    void updateTimeLabel()
+    {
+        m_time->setText(formatTime(m_position) + QStringLiteral(" / ")
+                        + formatTime(m_duration));
+    }
+
+    void togglePlay()
+    {
+        if (m_player->playbackState() == QMediaPlayer::PlayingState) {
+            m_player->pause();
+        } else {
+            m_player->play();
+        }
+    }
+
+    void showPlaybackError()
+    {
+        if (m_error)
+            return;
+        m_video->hide();
+        m_error = new QLabel(QStringLiteral("无法播放此文件"), this);
+        m_error->setAlignment(Qt::AlignCenter);
+        m_error->setStyleSheet(QStringLiteral("color: #d0d0d0; background: #000000;"));
+        static_cast<QVBoxLayout*>(layout())->insertWidget(0, m_error, 1);
+        m_playBtn->setEnabled(false);
+        m_slider->setEnabled(false);
+    }
+
+    QVideoWidget* m_video = nullptr;
+    QLabel* m_error = nullptr;
+    QToolButton* m_playBtn = nullptr;
+    QSlider* m_slider = nullptr;
+    QSlider* m_volume = nullptr;
+    QLabel* m_time = nullptr;
+    QMediaPlayer* m_player = nullptr;
+    QAudioOutput* m_audio = nullptr;
+    qint64 m_duration = 0;
+    qint64 m_position = 0;
+    bool m_userSeeking = false;
+};
+
+} // namespace
+
+bool VideoViewer::canHandle(const QString& path)
+{
+    const QFileInfo info(path);
+    return info.isFile() && mediaExtensions().contains(info.suffix().toLower());
+}
+
+void VideoViewer::prepare(const QString& path, ViewerContext& ctx)
+{
+    Q_UNUSED(path);
+    ctx.preferredSize = QSize(900, 600);
+}
+
+QWidget* VideoViewer::createWidget(const QString& path, ViewerContext& ctx)
+{
+    Q_UNUSED(ctx);
+    return new VideoPlayerWidget(path);
+}
+
+#endif // Q_OS_WIN

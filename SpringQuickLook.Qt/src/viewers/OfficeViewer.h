@@ -7,8 +7,9 @@
 
 class PdfViewer;
 
-// Office preview via the bundled .NET bridge (Syncfusion -> PDF), then the
-// existing PDFium pipeline. Mirrors the C# OfficeViewer format coverage.
+// Office preview: document -> PDF -> pdfium pipeline. Windows uses the bundled
+// .NET OfficeBridge (Syncfusion); other platforms use LibreOffice headless.
+// Mirrors the C# OfficeViewer format coverage.
 class OfficeViewer : public IViewer
 {
 public:
@@ -25,5 +26,6 @@ private:
     std::unique_ptr<PdfViewer> m_pdf;
     std::shared_ptr<PdfCleanupState> m_pdfState;
     std::function<void(const QString&)> m_statusCallback;
+    std::function<bool()> m_isCancelled;
     bool m_pdfLoaded = false;
 };

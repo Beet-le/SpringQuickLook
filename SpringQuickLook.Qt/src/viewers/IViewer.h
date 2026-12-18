@@ -8,11 +8,15 @@
 
 // Per-preview context, mirroring the C# ContextObject subset we need.
 struct ViewerContext {
+    QString path; // absolute path being previewed (used by caption actions)
     QString title;
     QSize preferredSize{800, 600};
     bool canResize = true;
     bool fullWindowDragging = false;
     std::function<void(const QString&)> onStatus;
+    // True once the load has been superseded (newer selection or window
+    // closed); long-running viewers should abort promptly.
+    std::function<bool()> isCancelled;
 };
 
 // C++ mirror of the C# IViewer contract, split for thread safety:

@@ -46,7 +46,11 @@ TelemetryService& TelemetryService::instance()
 
 TelemetryService::TelemetryService(QObject* parent)
     : QObject(parent)
+#ifdef Q_OS_WIN
     , m_userId(qEnvironmentVariable("USERNAME"))
+#else
+    , m_userId(qEnvironmentVariable("USER"))
+#endif
 {
     QNetworkProxyFactory::setUseSystemConfiguration(true);
     m_nam.setTransferTimeout(kTransferTimeoutMs);

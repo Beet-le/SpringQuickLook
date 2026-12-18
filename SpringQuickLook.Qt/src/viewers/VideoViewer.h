@@ -2,9 +2,9 @@
 
 #include "viewers/IViewer.h"
 
-// Video/audio viewer using a minimal DirectShow filter graph (system codecs).
-// Qt Multimedia is not installed, so DirectShow is the dependency-free path.
-// Formats without a system decoder fall back to the InfoPanel.
+// Video/audio viewer. Windows builds a minimal DirectShow filter graph with
+// bundled LAV filters; other platforms use Qt Multimedia (FFmpeg backend).
+// Playback errors are reported inside the player pane.
 class VideoViewer : public IViewer
 {
 public:

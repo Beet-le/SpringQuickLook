@@ -3,6 +3,9 @@
 #include <QObject>
 #include <QThread>
 
+#include <atomic>
+#include <memory>
+
 #include "viewers/IViewer.h"
 
 class PreviewWindow;
@@ -44,6 +47,9 @@ private:
     void onSelectionReady(const QString& path);
     void onLoaded(bool ok, const QString& error);
     void onWindowClosed();
+    void forgetCurrentWindow();
+    void openWithCurrent();
+    void openWithPath(const QString& path);
     void unloadViewer();
     void showFallback();
     void requestSelection(bool forSwitch);
@@ -54,8 +60,11 @@ private:
     QString m_currentPath;
     QString m_pendingPreviewPath;
     ViewerContext m_ctx;
+    // Set when the in-flight load is superseded so viewers can abort it.
+    std::shared_ptr<std::atomic_bool> m_cancelFlag;
     bool m_loading = false;
     bool m_pendingPreviewForce = false;
+    bool m_pendingForget = false;
     bool m_pendingToggle = false;
     bool m_pendingSwitch = false;
 
