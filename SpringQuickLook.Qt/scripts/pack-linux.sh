@@ -167,20 +167,54 @@ while [ "${#queue[@]}" -gt 0 ]; do
 done
 
 # Launcher that wires LD_LIBRARY_PATH to the bundled libraries and points
-# Qt WebEngine at its bundled helper process.
+# Qt WebEngine at its bundled helper process. Archives copied through
+# NAS/SMB shares or unpacked with GUI tools often lose the execute bit (or
+# land on a noexec mount), so repair the permissions in place and, if the
+# mount still refuses to execute, fall back to a copy under ~/.cache.
 cat > "$DIST/SpringQuickLook.sh" <<'EOF'
 #!/bin/bash
-DIR="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-if [ -x "$DIR/libexec/QtWebEngineProcess" ]; then
-    export QTWEBENGINEPROCESS_PATH="$DIR/libexec/QtWebEngineProcess"
-    export QTWEBENGINE_RESOURCES_PATH="$DIR/resources"
-    export QTWEBENGINE_LOCALES_PATH="$DIR/translations/qtwebengine_locales"
-    # Local preview content only; the Chromium sandbox often cannot start on
-    # AppArmor-restricted distributions (Ubuntu 24.04+).
-    export QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}"
+run_app() {
+    local dir="$1"
+    shift
+    export LD_LIBRARY_PATH="$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    if [ -x "$dir/libexec/QtWebEngineProcess" ]; then
+        export QTWEBENGINEPROCESS_PATH="$dir/libexec/QtWebEngineProcess"
+        export QTWEBENGINE_RESOURCES_PATH="$dir/resources"
+        export QTWEBENGINE_LOCALES_PATH="$dir/translations/qtwebengine_locales"
+        # Local preview content only; the Chromium sandbox often cannot start on
+        # AppArmor-restricted distributions (Ubuntu 24.04+).
+        export QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}"
+    fi
+    "$dir/SpringQuickLook.Qt" "$@"
+}
+
+SELF="$0"
+# Resolve symlinks so launchers like /usr/bin/springquicklook -> /opt/... work.
+if command -v readlink >/dev/null 2>&1; then
+    SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 fi
-exec "$DIR/SpringQuickLook.Qt" "$@"
+DIR="$(cd "$(dirname "$SELF")" && pwd)"
+if [ ! -x "$DIR/SpringQuickLook.Qt" ]; then
+    chmod +x "$DIR/SpringQuickLook.Qt" "$DIR/bsdtar" \
+        "$DIR/libexec/QtWebEngineProcess" "$DIR/SpringQuickLook.sh" 2>/dev/null
+fi
+run_app "$DIR" "$@"
+ec=$?
+if [ "$ec" -ne 126 ]; then
+    exit "$ec"
+fi
+
+# Exit 126: execute permission denied (typically a noexec mount). Copy the
+# bundle once to a per-user cache that allows execution and run from there.
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/springquicklook-qt"
+if [ "$DIR" != "$CACHE" ] && mkdir -p "$CACHE"; then
+    cp -a "$DIR/." "$CACHE/" 2>/dev/null
+    chmod +x "$CACHE/SpringQuickLook.Qt" "$CACHE/bsdtar" \
+        "$CACHE/libexec/QtWebEngineProcess" "$CACHE/SpringQuickLook.sh" 2>/dev/null
+    run_app "$CACHE" "$@"
+    exit $?
+fi
+exit "$ec"
 EOF
 chmod +x "$DIST/SpringQuickLook.sh"
 
@@ -192,3 +226,47 @@ echo "Bundled libraries: $lib_count, webengine: $HAS_WEBENGINE, total size: ${si
 tar -czf "$ROOT/dist/SpringQuickLook.Qt-portable-linux.tar.gz" -C "$ROOT/dist" \
     "$(basename "$DIST")"
 echo "Archive: $ROOT/dist/SpringQuickLook.Qt-portable-linux.tar.gz ($(du -sm "$ROOT/dist/SpringQuickLook.Qt-portable-linux.tar.gz" | cut -f1) MB)"
+
+# Debian package: same payload under /opt/springquicklook-qt, a launcher in
+# /usr/bin and a desktop entry, for machines where an admin can install it.
+if command -v dpkg-deb >/dev/null 2>&1; then
+    DEBROOT="$ROOT/dist/.deb-stage"
+    rm -rf "$DEBROOT"
+    APPDIR="$DEBROOT/opt/springquicklook-qt"
+    mkdir -p "$APPDIR" "$DEBROOT/DEBIAN" "$DEBROOT/usr/bin" \
+        "$DEBROOT/usr/share/applications"
+    cp -a "$DIST/." "$APPDIR/"
+    ln -s /opt/springquicklook-qt/SpringQuickLook.sh "$DEBROOT/usr/bin/springquicklook"
+    cat > "$DEBROOT/usr/share/applications/springquicklook-qt.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=SpringQuickLook
+Comment=Quick file preview
+Exec=/opt/springquicklook-qt/SpringQuickLook.sh %U
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Icon=springquicklook-qt
+EOF
+    ICON="$ROOT/resources/app.png"
+    if [ -f "$ICON" ]; then
+        mkdir -p "$DEBROOT/usr/share/icons/hicolor/128x128/apps"
+        cp "$ICON" "$DEBROOT/usr/share/icons/hicolor/128x128/apps/springquicklook-qt.png"
+    fi
+    DEB_SIZE=$(du -sk "$APPDIR" | cut -f1)
+    cat > "$DEBROOT/DEBIAN/control" <<EOF
+Package: springquicklook-qt
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Installed-Size: $DEB_SIZE
+Maintainer: SnowShot <noreply@localhost>
+Description: SpringQuickLook - quick file preview
+ Preview images, documents, media and archives in a lightweight window.
+EOF
+    DEB_FILE="$ROOT/dist/SpringQuickLook.Qt_0.1.0_amd64.deb"
+    dpkg-deb --root-owner-group --build "$DEBROOT" "$DEB_FILE" >/dev/null
+    rm -rf "$DEBROOT"
+    echo "Debian package: $DEB_FILE ($(du -sm "$DEB_FILE" | cut -f1) MB)"
+fi
