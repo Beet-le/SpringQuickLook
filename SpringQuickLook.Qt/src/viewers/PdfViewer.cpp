@@ -1,6 +1,7 @@
 #include "viewers/PdfViewer.h"
 
 #include "app/Translation.h"
+#include "viewers/SearchableWidget.h"
 
 #include <QAction>
 #include <QClipboard>
@@ -70,6 +71,12 @@ struct PdfiumApi
     decltype(&FPDFText_GetText) TextGetText = nullptr;
     decltype(&FPDFText_CountRects) TextCountRects = nullptr;
     decltype(&FPDFText_GetRect) TextGetRect = nullptr;
+    // Text search; optional at runtime.
+    decltype(&FPDFText_FindStart) TextFindStart = nullptr;
+    decltype(&FPDFText_FindNext) TextFindNext = nullptr;
+    decltype(&FPDFText_GetSchResultIndex) TextGetSchResultIndex = nullptr;
+    decltype(&FPDFText_GetSchCount) TextGetSchCount = nullptr;
+    decltype(&FPDFText_FindClose) TextFindClose = nullptr;
 };
 
 PdfiumApi g_api;
@@ -124,6 +131,12 @@ bool ensureLoaded()
     g_api.TextGetText = reinterpret_cast<decltype(&FPDFText_GetText)>(get("FPDFText_GetText"));
     g_api.TextCountRects = reinterpret_cast<decltype(&FPDFText_CountRects)>(get("FPDFText_CountRects"));
     g_api.TextGetRect = reinterpret_cast<decltype(&FPDFText_GetRect)>(get("FPDFText_GetRect"));
+    g_api.TextFindStart = reinterpret_cast<decltype(&FPDFText_FindStart)>(get("FPDFText_FindStart"));
+    g_api.TextFindNext = reinterpret_cast<decltype(&FPDFText_FindNext)>(get("FPDFText_FindNext"));
+    g_api.TextGetSchResultIndex =
+        reinterpret_cast<decltype(&FPDFText_GetSchResultIndex)>(get("FPDFText_GetSchResultIndex"));
+    g_api.TextGetSchCount = reinterpret_cast<decltype(&FPDFText_GetSchCount)>(get("FPDFText_GetSchCount"));
+    g_api.TextFindClose = reinterpret_cast<decltype(&FPDFText_FindClose)>(get("FPDFText_FindClose"));
 
     if (!g_api.InitLibrary || !g_api.LoadDocument || !g_api.CloseDocument || !g_api.GetPageCount
         || !g_api.LoadPage || !g_api.ClosePage || !g_api.GetPageWidth || !g_api.GetPageHeight
@@ -184,8 +197,8 @@ struct MappedPdfFile
 
 // One page; renders lazily into a DPI-aware cached bitmap and supports text
 // selection (drag / Ctrl+A) + copy (Ctrl+C or context menu) via PDFium's text
-// layer.
-class PdfPageWidget : public QWidget
+// layer, plus Ctrl+F search through SearchableWidget.
+class PdfPageWidget : public QWidget, public SearchableWidget
 {
 public:
     PdfPageWidget(std::shared_ptr<void> doc, int index, QSizeF pageSize, double scale,
@@ -226,6 +239,76 @@ public:
 
     // Drops the rendered page bitmap; it is re-rendered on the next paint.
     void dropCache() { m_cache = QImage(); }
+
+    // --- SearchableWidget (Ctrl+F) ---
+    int countMatches(const QString& query) override
+    {
+        m_findMatches.clear();
+        if (query.isEmpty() || !g_api.TextFindStart || !g_api.TextFindNext
+            || !g_api.TextGetSchResultIndex || !g_api.TextGetSchCount || !g_api.TextFindClose)
+            return 0;
+        FPDF_TEXTPAGE tp = textPage();
+        if (!tp)
+            return 0;
+        // PDFium's search pattern is a UTF-16LE string, not NUL-terminated
+        // (the length is part of the API contract), so pass the string data.
+        const std::u16string wide = query.toStdU16String();
+        FPDF_SCHHANDLE search = g_api.TextFindStart(
+            tp, reinterpret_cast<FPDF_WIDESTRING>(wide.c_str()), 0, 0);
+        if (!search)
+            return 0;
+        while (g_api.TextFindNext(search)) {
+            const int start = g_api.TextGetSchResultIndex(search);
+            const int count = g_api.TextGetSchCount(search);
+            if (start < 0 || count <= 0)
+                break; // safety: never spin on a broken result
+            m_findMatches.emplace_back(start, count);
+            if (m_findMatches.size() >= 10000)
+                break;
+        }
+        g_api.TextFindClose(search);
+        return int(m_findMatches.size());
+    }
+
+    void showMatch(int index) override
+    {
+        if (index < 0 || index >= int(m_findMatches.size()))
+            return;
+        const auto& match = m_findMatches[size_t(index)];
+        m_selecting = false;
+        m_anchor = match.first;
+        m_cursor = match.first + match.second - 1;
+        update();
+    }
+
+    QRect matchRect(int index) const override
+    {
+        if (index < 0 || index >= int(m_findMatches.size()) || !m_textPage
+            || !g_api.TextCountRects || !g_api.TextGetRect)
+            return {};
+        const auto& match = m_findMatches[size_t(index)];
+        const int rects = g_api.TextCountRects(m_textPage, match.first, match.second);
+        QRectF bounds;
+        for (int i = 0; i < rects; ++i) {
+            double l = 0, t = 0, r = 0, b = 0;
+            if (!g_api.TextGetRect(m_textPage, i, &l, &t, &r, &b))
+                continue;
+            const QRectF rc(l * m_scale, (m_pageSize.height() - t) * m_scale,
+                            (r - l) * m_scale, (t - b) * m_scale);
+            bounds = bounds.isNull() ? rc : bounds.united(rc);
+        }
+        return bounds.toAlignedRect();
+    }
+
+    void clearMatches() override
+    {
+        m_findMatches.clear();
+        if (m_anchor >= 0 || m_cursor >= 0) {
+            m_anchor = m_cursor = -1;
+            m_selecting = false;
+            update();
+        }
+    }
 
 protected:
     bool event(QEvent* e) override
@@ -540,6 +623,7 @@ private:
     bool m_selecting = false;
     int m_anchor = -1;
     int m_cursor = -1;
+    std::vector<std::pair<int, int>> m_findMatches; // (char index, length)
 };
 
 class ZoomScrollArea : public QScrollArea

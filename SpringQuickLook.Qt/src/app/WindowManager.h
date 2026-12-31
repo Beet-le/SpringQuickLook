@@ -40,6 +40,9 @@ public slots:
     void toggleFullscreen();
     void runAndClose();
     void onForegroundChanged();
+    // Global Esc hook: closes the Ctrl+F find bar first when it is focused,
+    // returns false when the preview window itself should close.
+    bool handleEscape();
 
 private:
     void doToggle(const QString& path);

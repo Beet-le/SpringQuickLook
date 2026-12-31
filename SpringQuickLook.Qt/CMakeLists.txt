@@ -35,11 +35,14 @@ set(SOURCES
     src/app/WindowManager.cpp
     src/ui/PreviewWindow.cpp
     src/ui/TitleBar.cpp
+    src/ui/FindBar.h
+    src/ui/FindBar.cpp
     src/ui/BusyIndicator.cpp
     src/viewers/ViewerRegistry.cpp
     src/viewers/CodeHighlighter.h
     src/viewers/CodeHighlighter.cpp
     src/viewers/InfoPanelViewer.cpp
+    src/viewers/SearchableWidget.h
     src/viewers/FolderViewer.cpp
     src/viewers/TextViewer.cpp
     src/viewers/ImageViewer.cpp

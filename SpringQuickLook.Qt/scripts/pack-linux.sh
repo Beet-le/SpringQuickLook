@@ -234,10 +234,10 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     rm -rf "$DEBROOT"
     APPDIR="$DEBROOT/opt/springquicklook-qt"
     mkdir -p "$APPDIR" "$DEBROOT/DEBIAN" "$DEBROOT/usr/bin" \
-        "$DEBROOT/usr/share/applications"
+        "$DEBROOT/usr/share/applications" "$DEBROOT/usr/share/nemo/actions"
     cp -a "$DIST/." "$APPDIR/"
     ln -s /opt/springquicklook-qt/SpringQuickLook.sh "$DEBROOT/usr/bin/springquicklook"
-    cat > "$DEBROOT/usr/share/applications/springquicklook-qt.desktop" <<'EOF'
+cat > "$DEBROOT/usr/share/applications/springquicklook-qt.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=SpringQuickLook
@@ -248,10 +248,23 @@ StartupNotify=false
 Categories=Utility;
 Icon=springquicklook-qt
 EOF
+    # Nemo (Cinnamon's file manager) right-click menu entry. This is the
+    # primary way to open a preview on Linux: select a file, right-click,
+    # choose "用 SpringQuickLook 查看".
+cat > "$DEBROOT/usr/share/nemo/actions/springquicklook.nemo_action" <<'EOF'
+[Nemo Action]
+Active=true
+Name=用 SpringQuickLook 查看
+Comment=使用 SpringQuickLook 快速预览文件
+Exec=/opt/springquicklook-qt/SpringQuickLook.sh %F
+Icon-Name=springquicklook-qt
+Selection=s
+Extensions=any;
+EOF
     ICON="$ROOT/resources/app.png"
     if [ -f "$ICON" ]; then
-        mkdir -p "$DEBROOT/usr/share/icons/hicolor/128x128/apps"
-        cp "$ICON" "$DEBROOT/usr/share/icons/hicolor/128x128/apps/springquicklook-qt.png"
+        mkdir -p "$DEBROOT/usr/share/icons/hicolor/256x256/apps"
+        cp "$ICON" "$DEBROOT/usr/share/icons/hicolor/256x256/apps/springquicklook-qt.png"
     fi
     DEB_SIZE=$(du -sk "$APPDIR" | cut -f1)
     cat > "$DEBROOT/DEBIAN/control" <<EOF

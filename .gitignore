@@ -298,3 +298,4 @@ __pycache__/
 !/Build/sideload.crt
 !/Build/sideload.key
 !/Build/sideload.pfx
+/SpringQuickLook.Qt/dist

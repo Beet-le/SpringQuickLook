@@ -131,6 +131,9 @@ WindowManager::~WindowManager()
 
 void WindowManager::toggle(const QString& path)
 {
+    // Space typed into the Ctrl+F find field must not toggle the preview.
+    if (path.isEmpty() && m_window && m_window->isFindBarFocused())
+        return;
     if (!path.isEmpty()) {
         doToggle(path);
         return;
@@ -159,7 +162,7 @@ void WindowManager::close()
 
 void WindowManager::switchNext()
 {
-    if (!m_window || !m_window->isVisible())
+    if (!m_window || !m_window->isVisible() || m_window->isFindBarFocused())
         return;
     requestSelection(true);
 }
@@ -179,6 +182,10 @@ void WindowManager::toggleFullscreen()
 void WindowManager::runAndClose()
 {
     if (!m_window || !m_window->isVisible())
+        return;
+    // Enter in the find field steps to the next match; it must not open the
+    // file with the system handler and close the preview.
+    if (m_window->isFindBarFocused())
         return;
 
     // Focus in Explorer/Desktop: just close, let the system handle Enter.
@@ -202,6 +209,18 @@ void WindowManager::runAndClose()
     if (!m_currentPath.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_currentPath));
     close();
+}
+
+bool WindowManager::handleEscape()
+{
+    if (!m_window || !m_window->isVisible())
+        return false;
+    if (m_window->isFindBarFocused()) {
+        m_window->dismissFindBar();
+        return true;
+    }
+    // Esc already dismissed the find bar on key-down inside the window.
+    return m_window->consumeRecentFindDismiss();
 }
 
 void WindowManager::onForegroundChanged()

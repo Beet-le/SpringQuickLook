@@ -66,7 +66,15 @@ int main(int argc, char* argv[])
         filePath = QDir::toNativeSeparators(QFileInfo(filePath).absoluteFilePath());
 
     if (!SingleInstance::tryAcquire()) {
+#ifdef Q_OS_WIN
         SingleInstance::sendToPrimary(QStringLiteral("TOGGLE"), filePath);
+#else
+        // Launched from the file manager's context menu ("用 SpringQuickLook 查看"):
+        // always show the preview instead of toggling an already visible one closed.
+        SingleInstance::sendToPrimary(filePath.isEmpty() ? QStringLiteral("TOGGLE")
+                                                         : QStringLiteral("PREVIEW"),
+                                      filePath);
+#endif
         return 0;
     }
 
@@ -88,6 +96,8 @@ int main(int argc, char* argv[])
                      [&manager](const QString& cmd, const QString& path) {
         if (cmd == QLatin1String("TOGGLE"))
             manager.toggle(path);
+        else if (cmd == QLatin1String("PREVIEW"))
+            manager.preview(path);
         else if (cmd == QLatin1String("CLOSE"))
             manager.close();
     });
@@ -95,7 +105,10 @@ int main(int argc, char* argv[])
     KeyboardHook hook;
     hook.install();
     QObject::connect(&hook, &KeyboardHook::togglePreview, &manager, [&manager] { manager.toggle(); });
-    QObject::connect(&hook, &KeyboardHook::closePreview, &manager, &WindowManager::close);
+    QObject::connect(&hook, &KeyboardHook::closePreview, &manager, [&manager] {
+        if (!manager.handleEscape())
+            manager.close();
+    });
     QObject::connect(&hook, &KeyboardHook::switchPreview, &manager, &WindowManager::switchNext);
     QObject::connect(&hook, &KeyboardHook::reloadPreview, &manager, &WindowManager::reload);
     QObject::connect(&hook, &KeyboardHook::fullscreenPreview, &manager, &WindowManager::toggleFullscreen);

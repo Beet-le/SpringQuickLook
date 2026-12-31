@@ -3,28 +3,47 @@
 #include "app/Settings.h"
 #include "app/Translation.h"
 #include "ui/BusyIndicator.h"
+#include "ui/FindBar.h"
 #include "ui/TitleBar.h"
+#include "viewers/SearchableWidget.h"
 
+#include <QAbstractItemModel>
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QCursor>
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPropertyAnimation>
 #include <QScreen>
+#include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
+#include <QTextDocument>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
 #include <QWindow>
+
+#ifdef SQR_HAS_WEBENGINE
+#include <QWebEngineFindTextResult>
+#include <QWebEnginePage>
+#include <QWebEngineView>
+#endif
+
+#include <algorithm>
+#include <functional>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -69,6 +88,28 @@ QString openButtonToolTip(const QString& path, const QString& fallbackTitle)
     raw.replace(QStringLiteral("{0}"), name);
     return raw;
 }
+
+// Ctrl+F prefill: selected text of the visible text viewer, if any.
+QString selectedTextSeed(QWidget* root)
+{
+    for (QPlainTextEdit* plain : root->findChildren<QPlainTextEdit*>()) {
+        if (!plain->isVisibleTo(root))
+            continue;
+        QString t = plain->textCursor().selectedText();
+        if (!t.isEmpty())
+            return t.replace(QChar(QChar::ParagraphSeparator), QLatin1Char(' ')).left(200);
+    }
+    for (QTextEdit* edit : root->findChildren<QTextEdit*>()) {
+        if (!edit->isVisibleTo(root))
+            continue;
+        QString t = edit->textCursor().selectedText();
+        if (!t.isEmpty())
+            return t.replace(QChar(QChar::ParagraphSeparator), QLatin1Char(' ')).left(200);
+    }
+    return {};
+}
+
+constexpr int kMaxFindMatches = 5000;
 
 #ifdef Q_OS_WIN
 struct AccentPolicy { DWORD state; DWORD flags; DWORD gradientColor; DWORD animationId; };
@@ -145,29 +186,29 @@ PreviewWindow::PreviewWindow(QWidget* parent)
     connect(m_titleBar, &TitleBar::pinClicked, this, &PreviewWindow::onPinClicked);
     connect(m_titleBar, &TitleBar::reloadClicked, this, [this] { emit reloadRequested(); });
     connect(m_titleBar, &TitleBar::copyAsPathRequested, this, &PreviewWindow::copyAsPath);
-    connect(m_titleBar, &TitleBar::windowStatusClicked, this, [this] {
-        if (m_fullscreen)
-            return;
-        if (isMaximized())
-            showNormal();
-        else
-            showMaximized();
-    });
+    connect(m_titleBar, &TitleBar::windowStatusClicked, this, &PreviewWindow::toggleMaximized);
     connect(m_titleBar, &TitleBar::titleDoubleClicked, this, [this] {
-        if (m_canResize && !m_fullscreen) {
-            if (isMaximized())
-                showNormal();
-            else
-                showMaximized();
-        }
+        if (m_canResize && !m_fullscreen)
+            toggleMaximized();
     });
     connect(m_titleBar, &TitleBar::dragMove, this, [this](const QPoint& delta) {
-        if (!m_fullscreen)
+        if (!m_fullscreen && !maximizedState())
             move(pos() + delta);
     });
 
     auto* esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
-    connect(esc, &QShortcut::activated, this, &PreviewWindow::close);
+    connect(esc, &QShortcut::activated, this, [this] {
+        if (!dismissFindBar())
+            close();
+    });
+
+    m_findBar = new FindBar(this);
+    m_findBar->hide();
+    connect(m_findBar, &FindBar::queryChanged, this, &PreviewWindow::onFindQueryChanged);
+    connect(m_findBar, &FindBar::nextRequested, this, &PreviewWindow::findStep);
+    connect(m_findBar, &FindBar::closed, this, &PreviewWindow::closeFind);
+    auto* findShortcut = new QShortcut(QKeySequence::Find, this);
+    connect(findShortcut, &QShortcut::activated, this, &PreviewWindow::openFind);
 
 #ifndef Q_OS_WIN
     // Frameless windows have no system resize border on X11/Wayland, so the
@@ -262,10 +303,23 @@ void PreviewWindow::applyContext(const ViewerContext& ctx)
                                         qMax(1, avail.height() - frameH) * 0.9 / preferred.height()));
     const QSize client(qMax(400, int(preferred.width() * ratio)),
                        qMax(200, int(preferred.height() * ratio)));
+#ifndef Q_OS_WIN
+    // Keep an emulated-maximized window covering the screen when the previewed
+    // file changes.
+    if (m_maximized) {
+        QScreen* maxScreen = QGuiApplication::screenAt(frameGeometry().center());
+        if (!maxScreen)
+            maxScreen = QGuiApplication::primaryScreen();
+        if (maxScreen)
+            setGeometry(maxScreen->availableGeometry());
+        m_titleBar->setMaximized(true);
+        return;
+    }
+#endif
     const QSize size(client.width(), client.height() + frameH);
     resize(size);
     move(avail.center() - QPoint(size.width() / 2, size.height() / 2));
-    m_titleBar->setMaximized(isMaximized());
+    m_titleBar->setMaximized(maximizedState());
 }
 
 void PreviewWindow::setContent(QWidget* content)
@@ -278,6 +332,7 @@ void PreviewWindow::setContent(QWidget* content)
 
 void PreviewWindow::clearContent()
 {
+    closeFind();
     while (QLayoutItem* item = m_contentLayout->takeAt(0)) {
         if (QWidget* w = item->widget())
             w->deleteLater();
@@ -385,6 +440,14 @@ void PreviewWindow::closeEvent(QCloseEvent* e)
     e->accept();
 }
 
+void PreviewWindow::hideEvent(QHideEvent* e)
+{
+#ifndef Q_OS_WIN
+    clearResizeCursor();
+#endif
+    QWidget::hideEvent(e);
+}
+
 void PreviewWindow::changeEvent(QEvent* e)
 {
     if (e->type() == QEvent::WindowActivate || e->type() == QEvent::WindowDeactivate) {
@@ -396,7 +459,7 @@ void PreviewWindow::changeEvent(QEvent* e)
                        isVisible() ? QStringLiteral("1") : QStringLiteral("0")));
     }
     if (e->type() == QEvent::WindowStateChange && m_titleBar)
-        m_titleBar->setMaximized(isMaximized());
+        m_titleBar->setMaximized(maximizedState());
     if (e->type() == QEvent::WindowDeactivate
         && Settings::getBool(QStringLiteral("CloseOnLostFocus"), false)
         && !m_pinned) {
@@ -422,7 +485,8 @@ void PreviewWindow::changeEvent(QEvent* e)
 void PreviewWindow::keyPressEvent(QKeyEvent* e)
 {
     if (e->key() == Qt::Key_Escape) {
-        close();
+        if (!dismissFindBar())
+            close();
         return;
     }
     QWidget::keyPressEvent(e);
@@ -459,6 +523,7 @@ void PreviewWindow::resizeEvent(QResizeEvent* e)
     m_statusLabel->adjustSize();
     m_statusLabel->move((width() - m_statusLabel->width()) / 2,
                         busyY + m_busy->height() + 12);
+    positionFindBar();
 }
 
 void PreviewWindow::paintEvent(QPaintEvent*)
@@ -511,13 +576,488 @@ bool PreviewWindow::nativeEvent(const QByteArray& eventType, void* message, qint
     return QWidget::nativeEvent(eventType, message, result);
 }
 
+void PreviewWindow::toggleMaximized()
+{
+    if (m_fullscreen)
+        return;
+#ifdef Q_OS_WIN
+    if (isMaximized())
+        showNormal();
+    else
+        showMaximized();
+#else
+    // Qt::Tool frameless windows are typed as UTILITY windows on X11 and most
+    // window managers refuse to maximize those, so emulate it by saving the
+    // normal geometry and filling the screen's available area.
+    if (m_maximized) {
+        m_maximized = false;
+        if (m_normalGeometry.isValid())
+            setGeometry(m_normalGeometry);
+    } else {
+        m_normalGeometry = geometry();
+        QScreen* screen = QGuiApplication::screenAt(frameGeometry().center());
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        if (screen)
+            setGeometry(screen->availableGeometry());
+        m_maximized = true;
+    }
+    m_titleBar->setMaximized(m_maximized);
+#endif
+}
+
+bool PreviewWindow::maximizedState() const
+{
+#ifdef Q_OS_WIN
+    return isMaximized();
+#else
+    return m_maximized;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Ctrl+F find bar
+// ---------------------------------------------------------------------------
+
+void PreviewWindow::positionFindBar()
+{
+    if (!m_findBar)
+        return;
+    m_findBar->move(qMax(8, width() - m_findBar->width() - 12), m_titleBar->height() + 8);
+    if (m_findBar->isVisible())
+        m_findBar->raise();
+}
+
+void PreviewWindow::openFind()
+{
+    if (!m_findBar)
+        return;
+    positionFindBar();
+    if (m_findBar->isVisible()) {
+        m_findBar->activate();
+        return;
+    }
+    // Prefill from the current text selection, like a browser's Ctrl+F.
+    const QString seed = m_contentHost ? selectedTextSeed(m_contentHost) : QString();
+    m_findBar->activate(seed);
+}
+
+void PreviewWindow::closeFind()
+{
+    resetFind();
+    if (m_findBar) {
+        m_findBar->clearText();
+        m_findBar->hide();
+    }
+}
+
+bool PreviewWindow::isFindBarFocused() const
+{
+    if (!m_findBar || !m_findBar->isVisible())
+        return false;
+    const QWidget* focus = QApplication::focusWidget();
+    return focus && (focus == m_findBar || m_findBar->isAncestorOf(focus));
+}
+
+bool PreviewWindow::dismissFindBar()
+{
+    if (!m_findBar || !m_findBar->isVisible())
+        return false;
+    closeFind();
+    m_findDismissTimer.start();
+    return true;
+}
+
+bool PreviewWindow::consumeRecentFindDismiss()
+{
+    if (m_findDismissTimer.isValid() && m_findDismissTimer.elapsed() < 700) {
+        m_findDismissTimer.invalidate();
+        return true;
+    }
+    return false;
+}
+
+void PreviewWindow::onFindQueryChanged(const QString& query)
+{
+    dropFindState();
+    m_findQuery = query;
+    if (query.isEmpty()) {
+        m_findBar->clearResult();
+        return;
+    }
+    locateFindTarget();
+    if (m_findKind == FindKind::None) {
+        m_findBar->setResult(0, 0);
+        return;
+    }
+    runFind();
+}
+
+void PreviewWindow::runFind()
+{
+    switch (m_findKind) {
+    case FindKind::Text: {
+        QTextDocument* doc = nullptr;
+        if (auto* plain = qobject_cast<QPlainTextEdit*>(m_findTargetWidget.data()))
+            doc = plain->document();
+        else if (auto* edit = qobject_cast<QTextEdit*>(m_findTargetWidget.data()))
+            doc = edit->document();
+        m_textMatches.clear();
+        if (doc) {
+            QTextCursor cursor(doc);
+            while (m_textMatches.size() < kMaxFindMatches) {
+                const QTextCursor found = doc->find(m_findQuery, cursor);
+                if (found.isNull() || !found.hasSelection())
+                    break;
+                const int start = found.selectionStart();
+                const int end = found.selectionEnd();
+                if (end <= start)
+                    break;
+                m_textMatches.append(FindRange{start, end - start});
+                cursor.setPosition(end);
+            }
+        }
+        m_findTotal = int(m_textMatches.size());
+        if (m_findTotal > 0) {
+            m_findCurrent = 0;
+            applyTextFind();
+            m_findBar->setResult(1, m_findTotal);
+        } else {
+            m_findBar->setResult(0, 0);
+        }
+        break;
+    }
+    case FindKind::Items: {
+        m_findModelIndexes.clear();
+        auto* view = qobject_cast<QAbstractItemView*>(m_findTargetWidget.data());
+        QAbstractItemModel* model = view ? view->model() : nullptr;
+        if (model) {
+            std::function<void(const QModelIndex&)> walk = [&](const QModelIndex& parent) {
+                const int rows = model->rowCount(parent);
+                const int cols = model->columnCount(parent);
+                for (int r = 0; r < rows && m_findModelIndexes.size() < kMaxFindMatches; ++r) {
+                    for (int c = 0; c < cols; ++c) {
+                        const QModelIndex idx = model->index(r, c, parent);
+                        const QString text = model->data(idx, Qt::DisplayRole).toString();
+                        if (!text.isEmpty() && text.contains(m_findQuery, Qt::CaseInsensitive)) {
+                            m_findModelIndexes.append(QPersistentModelIndex(idx));
+                            if (m_findModelIndexes.size() >= kMaxFindMatches)
+                                break;
+                        }
+                    }
+                    const QModelIndex first = model->index(r, 0, parent);
+                    if (first.isValid() && model->hasChildren(first))
+                        walk(first);
+                }
+            };
+            walk(QModelIndex());
+        }
+        m_findTotal = int(m_findModelIndexes.size());
+        if (m_findTotal > 0) {
+            m_findCurrent = 0;
+            showItemFindMatch();
+            m_findBar->setResult(1, m_findTotal);
+        } else {
+            m_findBar->setResult(0, 0);
+        }
+        break;
+    }
+    case FindKind::Searchable: {
+        m_findSearchableCounts.clear();
+        int total = 0;
+        for (QWidget* w : m_findSearchables) {
+            auto* s = dynamic_cast<SearchableWidget*>(w);
+            const int n = s ? s->countMatches(m_findQuery) : 0;
+            m_findSearchableCounts.append(n);
+            total += n;
+        }
+        m_findTotal = total;
+        if (total > 0) {
+            m_findCurrent = 0;
+            showSearchableMatch();
+            m_findBar->setResult(1, total);
+        } else {
+            m_findBar->setResult(0, 0);
+        }
+        break;
+    }
+    case FindKind::Web: {
+#ifdef SQR_HAS_WEBENGINE
+        auto* view = qobject_cast<QWebEngineView*>(m_findTargetWidget.data());
+        QWebEnginePage* page = view ? view->page() : nullptr;
+        if (!page) {
+            m_findTotal = 0;
+            m_findBar->setResult(0, 0);
+            break;
+        }
+        m_findTotal = 0;
+        m_findWebCurrent = 0;
+        m_findBar->clearResult(); // resolved asynchronously below
+        const QString query = m_findQuery;
+        page->findText(query, QWebEnginePage::FindFlags(),
+                       [this, query](const QWebEngineFindTextResult& result) {
+            if (query != m_findQuery || m_findKind != FindKind::Web)
+                return;
+            m_findTotal = result.numberOfMatches();
+            if (m_findTotal > 0) {
+                m_findWebCurrent = qMax(0, result.activeMatch() - 1);
+                m_findBar->setResult(result.activeMatch(), m_findTotal);
+            } else {
+                m_findWebCurrent = -1;
+                m_findBar->setResult(0, 0);
+            }
+        });
+#endif
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void PreviewWindow::findStep(bool backward)
+{
+    if (m_findQuery.isEmpty()) {
+        if (m_findBar)
+            m_findBar->activate();
+        return;
+    }
+    if (m_findKind == FindKind::None) {
+        // The viewer content may have finished loading since the query.
+        onFindQueryChanged(m_findQuery);
+        return;
+    }
+    if (m_findTotal <= 0)
+        return;
+    switch (m_findKind) {
+    case FindKind::Text:
+        m_findCurrent = (m_findCurrent + (backward ? -1 : 1) + m_findTotal) % m_findTotal;
+        applyTextFind();
+        m_findBar->setResult(m_findCurrent + 1, m_findTotal);
+        break;
+    case FindKind::Items:
+        m_findCurrent = (m_findCurrent + (backward ? -1 : 1) + m_findTotal) % m_findTotal;
+        showItemFindMatch();
+        m_findBar->setResult(m_findCurrent + 1, m_findTotal);
+        break;
+    case FindKind::Searchable:
+        m_findCurrent = (m_findCurrent + (backward ? -1 : 1) + m_findTotal) % m_findTotal;
+        showSearchableMatch();
+        m_findBar->setResult(m_findCurrent + 1, m_findTotal);
+        break;
+    case FindKind::Web:
+        stepWebFind(backward);
+        break;
+    default:
+        break;
+    }
+}
+
+void PreviewWindow::stepWebFind(bool backward)
+{
+#ifdef SQR_HAS_WEBENGINE
+    auto* view = qobject_cast<QWebEngineView*>(m_findTargetWidget.data());
+    QWebEnginePage* page = view ? view->page() : nullptr;
+    if (!page)
+        return;
+    const QString query = m_findQuery;
+    QWebEnginePage::FindFlags flags;
+    if (backward)
+        flags |= QWebEnginePage::FindBackward;
+    page->findText(query, flags, [this, query](const QWebEngineFindTextResult& result) {
+        if (query != m_findQuery || m_findKind != FindKind::Web)
+            return;
+        m_findTotal = result.numberOfMatches();
+        if (m_findTotal > 0) {
+            m_findWebCurrent = qMax(0, result.activeMatch() - 1);
+            m_findBar->setResult(result.activeMatch(), m_findTotal);
+        } else {
+            m_findWebCurrent = -1;
+            m_findBar->setResult(0, 0);
+        }
+    });
+#else
+    Q_UNUSED(backward);
+#endif
+}
+
+void PreviewWindow::applyTextFind()
+{
+    if (m_findKind != FindKind::Text || m_findCurrent < 0 || m_findCurrent >= m_textMatches.size())
+        return;
+    QWidget* widget = m_findTargetWidget.data();
+    QTextDocument* doc = nullptr;
+    if (auto* plain = qobject_cast<QPlainTextEdit*>(widget))
+        doc = plain->document();
+    else if (auto* edit = qobject_cast<QTextEdit*>(widget))
+        doc = edit->document();
+    if (!doc)
+        return;
+
+    QList<QTextEdit::ExtraSelection> selections;
+    selections.reserve(m_textMatches.size());
+    for (int i = 0; i < m_textMatches.size(); ++i) {
+        const FindRange& range = m_textMatches.at(i);
+        QTextCursor c(doc);
+        c.setPosition(range.start);
+        c.setPosition(range.start + range.len, QTextCursor::KeepAnchor);
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = c;
+        sel.format.setBackground(i == m_findCurrent ? QColor(255, 140, 0, 160)
+                                                    : QColor(255, 235, 59, 140));
+        selections.append(sel);
+    }
+
+    QTextCursor current(doc);
+    const FindRange& range = m_textMatches.at(m_findCurrent);
+    current.setPosition(range.start);
+    current.setPosition(range.start + range.len, QTextCursor::KeepAnchor);
+    if (auto* plain = qobject_cast<QPlainTextEdit*>(widget)) {
+        plain->setExtraSelections(selections);
+        plain->setTextCursor(current);
+        plain->ensureCursorVisible();
+    } else if (auto* edit = qobject_cast<QTextEdit*>(widget)) {
+        edit->setExtraSelections(selections);
+        edit->setTextCursor(current);
+        edit->ensureCursorVisible();
+    }
+}
+
+void PreviewWindow::showItemFindMatch()
+{
+    auto* view = qobject_cast<QAbstractItemView*>(m_findTargetWidget.data());
+    if (!view || m_findCurrent < 0 || m_findCurrent >= m_findModelIndexes.size())
+        return;
+    const QModelIndex idx(m_findModelIndexes.at(m_findCurrent));
+    if (!idx.isValid())
+        return;
+    view->setCurrentIndex(idx);
+    view->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+}
+
+void PreviewWindow::showSearchableMatch()
+{
+    if (m_findCurrent < 0 || m_findCurrent >= m_findTotal)
+        return;
+    int remaining = m_findCurrent;
+    for (int p = 0; p < m_findSearchables.size(); ++p) {
+        const int count = m_findSearchableCounts.value(p);
+        if (remaining >= count) {
+            remaining -= count;
+            continue;
+        }
+        QWidget* page = m_findSearchables.at(p);
+        auto* searchable = dynamic_cast<SearchableWidget*>(page);
+        if (!searchable)
+            return;
+        searchable->showMatch(remaining);
+        // Bring the match into view when the pages live in a scroll area.
+        const QRect rect = searchable->matchRect(remaining);
+        if (rect.isValid()) {
+            if (auto* area = m_contentHost->findChild<QScrollArea*>()) {
+                if (QWidget* content = area->widget()) {
+                    const QPoint center = page->mapTo(content, rect.center());
+                    area->ensureVisible(center.x(), center.y(), 60, 120);
+                }
+            }
+        }
+        return;
+    }
+}
+
+void PreviewWindow::dropFindState()
+{
+    if (m_findKind == FindKind::Text && m_findTargetWidget) {
+        if (auto* plain = qobject_cast<QPlainTextEdit*>(m_findTargetWidget.data()))
+            plain->setExtraSelections({});
+        else if (auto* edit = qobject_cast<QTextEdit*>(m_findTargetWidget.data()))
+            edit->setExtraSelections({});
+    } else if (m_findKind == FindKind::Searchable) {
+        for (QWidget* w : m_findSearchables) {
+            if (auto* s = dynamic_cast<SearchableWidget*>(w))
+                s->clearMatches();
+        }
+    }
+    m_findKind = FindKind::None;
+    m_findTargetWidget.clear();
+    m_findTotal = 0;
+    m_findCurrent = -1;
+    m_findWebCurrent = 0;
+    m_textMatches.clear();
+    m_findModelIndexes.clear();
+    m_findSearchables.clear();
+    m_findSearchableCounts.clear();
+}
+
+void PreviewWindow::resetFind()
+{
+    dropFindState();
+    m_findQuery.clear();
+    if (m_findBar)
+        m_findBar->clearResult();
+}
+
+void PreviewWindow::locateFindTarget()
+{
+    m_findKind = FindKind::None;
+    m_findTargetWidget.clear();
+    m_findSearchables.clear();
+    if (!m_contentHost)
+        return;
+
+#ifdef SQR_HAS_WEBENGINE
+    for (QWebEngineView* view : m_contentHost->findChildren<QWebEngineView*>()) {
+        if (view->isVisibleTo(m_contentHost)) {
+            m_findKind = FindKind::Web;
+            m_findTargetWidget = view;
+            return;
+        }
+    }
+#endif
+    for (QPlainTextEdit* plain : m_contentHost->findChildren<QPlainTextEdit*>()) {
+        if (plain->isVisibleTo(m_contentHost)) {
+            m_findKind = FindKind::Text;
+            m_findTargetWidget = plain;
+            return;
+        }
+    }
+    for (QTextEdit* edit : m_contentHost->findChildren<QTextEdit*>()) {
+        if (edit->isVisibleTo(m_contentHost)) {
+            m_findKind = FindKind::Text;
+            m_findTargetWidget = edit;
+            return;
+        }
+    }
+    for (QAbstractItemView* view : m_contentHost->findChildren<QAbstractItemView*>()) {
+        if (view->isVisibleTo(m_contentHost)) {
+            m_findKind = FindKind::Items;
+            m_findTargetWidget = view;
+            return;
+        }
+    }
+    // Custom-painted searchable pages (PDF), ordered top to bottom.
+    QList<QWidget*> pages;
+    for (QWidget* w : m_contentHost->findChildren<QWidget*>()) {
+        if (w->isVisibleTo(m_contentHost) && dynamic_cast<SearchableWidget*>(w))
+            pages.append(w);
+    }
+    std::sort(pages.begin(), pages.end(), [this](QWidget* a, QWidget* b) {
+        return a->mapTo(m_contentHost, QPoint(0, 0)).y()
+            < b->mapTo(m_contentHost, QPoint(0, 0)).y();
+    });
+    if (!pages.isEmpty()) {
+        m_findKind = FindKind::Searchable;
+        m_findSearchables = pages;
+    }
+}
+
 #ifndef Q_OS_WIN
 Qt::Edges PreviewWindow::resizeEdgesAt(const QPoint& globalPos) const
 {
     const QRect r = frameGeometry();
     if (!r.contains(globalPos))
         return {};
-    constexpr int kBorder = 6;
+    constexpr int kBorder = 8;
     Qt::Edges edges;
     if (globalPos.x() - r.left() < kBorder)
         edges |= Qt::LeftEdge;
@@ -530,23 +1070,73 @@ Qt::Edges PreviewWindow::resizeEdgesAt(const QPoint& globalPos) const
     return edges;
 }
 
+// Frameless windows have no system resize border on X11/Wayland, so the
+// resize cursor is applied manually while the pointer is over the border.
+void PreviewWindow::updateResizeCursor(const QPoint& globalPos)
+{
+    Qt::Edges edges;
+    if (m_canResize)
+        edges = resizeEdgesAt(globalPos);
+    Qt::CursorShape shape = Qt::ArrowCursor;
+    if (edges == (Qt::LeftEdge | Qt::TopEdge) || edges == (Qt::RightEdge | Qt::BottomEdge))
+        shape = Qt::SizeFDiagCursor;
+    else if (edges == (Qt::RightEdge | Qt::TopEdge) || edges == (Qt::LeftEdge | Qt::BottomEdge))
+        shape = Qt::SizeBDiagCursor;
+    else if (edges & (Qt::LeftEdge | Qt::RightEdge))
+        shape = Qt::SizeHorCursor;
+    else if (edges & (Qt::TopEdge | Qt::BottomEdge))
+        shape = Qt::SizeVerCursor;
+
+    if (shape == Qt::ArrowCursor) {
+        clearResizeCursor();
+        return;
+    }
+    const QCursor cursor(shape);
+    if (m_edgeCursorActive)
+        QGuiApplication::changeOverrideCursor(cursor);
+    else {
+        QGuiApplication::setOverrideCursor(cursor);
+        m_edgeCursorActive = true;
+    }
+}
+
+void PreviewWindow::clearResizeCursor()
+{
+    if (!m_edgeCursorActive)
+        return;
+    QGuiApplication::restoreOverrideCursor();
+    m_edgeCursorActive = false;
+}
+
 bool PreviewWindow::eventFilter(QObject* watched, QEvent* event)
 {
-    if ((event->type() == QEvent::MouseButtonPress
-         || event->type() == QEvent::MouseButtonDblClick)
-        && m_canResize && !m_fullscreen && isVisible()) {
-        auto* w = qobject_cast<QWidget*>(watched);
-        if (w && (w == this || isAncestorOf(w))) {
-            auto* me = static_cast<QMouseEvent*>(event);
-            if (me->button() == Qt::LeftButton) {
-                const Qt::Edges edges = resizeEdgesAt(me->globalPosition().toPoint());
-                if (edges) {
-                    if (QWindow* wh = windowHandle())
-                        wh->startSystemResize(edges);
-                    return true;
+    if (!isVisible())
+        return QWidget::eventFilter(watched, event);
+
+    const bool resizable = m_canResize && !m_fullscreen && !maximizedState();
+    if (resizable) {
+        if (event->type() == QEvent::MouseButtonPress
+            || event->type() == QEvent::MouseButtonDblClick) {
+            auto* w = qobject_cast<QWidget*>(watched);
+            if (w && (w == this || isAncestorOf(w))) {
+                auto* me = static_cast<QMouseEvent*>(event);
+                if (me->button() == Qt::LeftButton) {
+                    const Qt::Edges edges = resizeEdgesAt(me->globalPosition().toPoint());
+                    if (edges) {
+                        if (QWindow* wh = windowHandle())
+                            wh->startSystemResize(edges);
+                        return true;
+                    }
                 }
             }
+        } else if (event->type() == QEvent::MouseMove && watched == windowHandle()) {
+            auto* me = static_cast<QMouseEvent*>(event);
+            updateResizeCursor(me->globalPosition().toPoint());
+        } else if (event->type() == QEvent::Leave && watched == windowHandle()) {
+            clearResizeCursor();
         }
+    } else if (m_edgeCursorActive) {
+        clearResizeCursor();
     }
     return QWidget::eventFilter(watched, event);
 }
@@ -561,5 +1151,6 @@ void PreviewWindow::applyTheme()
         "#errorLabel { color: %1; font-size: 13px; }"
     ).arg(fg));
     m_titleBar->setDarkTheme(m_dark);
+    m_findBar->setDarkTheme(m_dark);
     update();
 }
